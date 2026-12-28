@@ -1907,6 +1907,14 @@ priv fn ascii_prefix_end(d: [u8], start: u64) -> u64 requires start <= d.len {
 priv fn is_ascii_short(bytes: [u8]) -> bool {
     let n: u64 = bytes.len;
     if n == 0u64 { return true };
+    if std.os.rtos() {
+        let i: u64 = 0u64;
+        while i < n {
+            if bytes[i] >= 128u8 { return false };
+            i += 1u64;
+        };
+        return true
+    };
     if n >= 8u64 {
         if n <= 16u64 {
             let w: u64 = std.bytes.load_u64_le(bytes, 0u64) | std.bytes.load_u64_le(bytes, n - 8u64);
@@ -1934,6 +1942,11 @@ priv fn is_ascii_short(bytes: [u8]) -> bool {
 priv fn skip_ascii_ge64(bytes: [u8]) -> u64 {
     let n: u64 = bytes.len;
     if n < 64u64 { return 0u64 };
+    if std.os.rtos() {
+        let at: u64 = 0u64;
+        while at < n && bytes[at] < 128u8 { at += 1u64; };
+        return at
+    };
     if n <= 128u64 {
         let a: simd<u8, 32> = std.simd.u8x32.load(bytes, 0u64) | std.simd.u8x32.load(bytes, 32u64);
         let b: simd<u8, 32> = std.simd.u8x32.load(bytes, n - 64u64) | std.simd.u8x32.load(bytes, n - 32u64);
@@ -2065,7 +2078,7 @@ priv fn kl_is_valid(pairs: simd<u8, 32>, conts: simd<u8, 32>) -> bool {
 priv fn find_non_ascii_near(bytes: [u8], at0: u64) -> u64 {
     let n: u64 = bytes.len;
     let at: u64 = at0;
-    if n >= 32u64 && at <= n - 32u64 {
+    if !std.os.rtos() && n >= 32u64 && at <= n - 32u64 {
         let m: u32 = (std.simd.u8x32.load(bytes, at) >= 128u8).bitmask();
         if m != 0u32 { return at + m.trailing_zeros().to_u64() };
         at += 32u64;
@@ -2100,7 +2113,7 @@ priv fn validate_utf8_nonascii(bytes: [u8], at0: u64) fails { std.Malformed } {
     if at >= n { return };
     at += utf8_step_non_ascii(bytes, at, bytes[at])?;
     if at == n { return };
-    if n >= 35u64 && n - at >= 16u64 {
+    if !std.os.rtos() && n >= 35u64 && n - at >= 16u64 {
         while at < 3u64 {
             let b: u8 = bytes[at];
             if b < 128u8 { at += 1u64; } else { at += utf8_step_non_ascii(bytes, at, b)?; };
