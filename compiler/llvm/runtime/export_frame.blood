@@ -357,12 +357,12 @@ priv fn write_ctx_restore_unwind(mut out: str, link: str, rt_mode: RtMode, targe
 
 /// `@__blood_active_scope` heads this thread's list of scopes still open, innermost first: each
 /// node is `[3 x i64]` (`{ prev, cancel cell address, live cell address }`), pushed at first fork
-/// and popped at exit by `std.tasks`. On 32-bit/Wasm32 targets (single-threaded) this runs inline.
-/// On 64-bit native targets it dispatches to `@blood_rt_scope_unwind`: `std/rt_sync.blood`'s
+/// and popped at exit by `std.tasks`. On Wasm32 (single-threaded) this runs inline.
+/// On native targets it dispatches to `@blood_rt_scope_unwind`: `std/rt_sync.blood`'s
 /// `@lang("scope_unwind")` strong definition overrides this weak single-threaded fallback whenever
 /// `std.tasks` is linked, keeping binaries without `std.tasks` small while multi-threaded ones
 /// drain deques/injectors/blocking queues and quiesce all workers in typechecked Blood code.
-/// The 64-bit wrapper (and the inline fallback's cleanup call) suspends `@__blood_steps_left`,
+/// The native wrapper (and the inline fallback's cleanup call) suspends `@__blood_steps_left`,
 /// `@__blood_heap_deadline`, and `@__blood_copy_deadline` to `-1` across teardown and restores
 /// their prior values on return (matching `@__blood_stack_cap_unwind`), so an exhausted budget
 /// cannot re-trap inside teardown before `@__blood_export_unwind` monotonically restores the
@@ -371,7 +371,7 @@ priv fn write_ctx_restore_unwind(mut out: str, link: str, rt_mode: RtMode, targe
 priv fn write_scope_unwind(mut out: str, link: str, target: LlvmTarget) {
     ensure_rt_decl(mut out, "@llvm.trap", DECL_TRAP)
     let pal = ptr_bytes(target_ptr_width(target))
-    let is_inline = target_is_wasm(target) || pal == 4
+    let is_inline = target_is_wasm(target)
     let (call_pre, call_post) = if is_inline {
         (unwind_budget_suspend_ir("cl_"), unwind_budget_restore_ir("cl_"))
     } else { ("", "") }
@@ -621,6 +621,9 @@ priv fn write_mutex_unwind(mut out: str, link: str, target: LlvmTarget) {
         }
         LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => {
             out.push("define internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
+        }
+        LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 | LlvmTarget.XtensaEsp32S3 => {
+            out.push("define internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\nentry:\n  call void @__blood_host_wake(i64 %a, i32 1)\n  ret void\n}\n\n")
         }
         .Aarch64Linux | .Aarch64Android => push_futex_syscall_wake_all(mut out, target, "98")
         .X86_64Linux => push_futex_syscall_wake_all(mut out, target, "202")

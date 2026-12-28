@@ -18,7 +18,7 @@ priv fn emit_frame_address(mut e: Emit, mut fe: FnEmitter, target: LlvmTarget, d
             emit_ir0(mut e.out, fe, fa_ir, n)
             emit_ir1(mut e.out, fe, "  ~0 = ptrtoint ptr %fa_~n to i64\n", n, dst_ssa)
         }
-        .Wasm32 => {
+        .Wasm32 | .Riscv32 | .Xtensa => {
             emit_ir1(mut e.out, fe, "  ~0 = add i64 0, 0\n", 0, dst_ssa)
         }
     }
@@ -256,7 +256,7 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
                         fe.traps.sites.push(decl_row("@llvm.aarch64.isb", "declare void @llvm.aarch64.isb(i32) nounwind"))
                         inst_push(mut e.out, fe, "  call void @llvm.aarch64.isb(i32 15)")
                     }
-                    .Wasm32 => ()
+                    .Wasm32 | .Riscv32 | .Xtensa => ()
                 }
                 let t = llvm_ty(m, mut e.memo, ty)
                 emit_ir3(mut e.out, fe, "  ~0 = select i1 true, ~1 ~2, ~1 ~2\n", 0, d, t, s)
@@ -342,6 +342,7 @@ pub fn push_control_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, scan: CheckScan
             let tag = target_os_tag(c.target)
             match m.types[body_reg_ty(c, dst).to_u64()] {
                 BirTypeNode.Enum { def } => push_make_enum(mut e.out, mut fe, c, m, mut e.memo, dst, def, tag.to_u32(), [])?
+                BirTypeNode.Bool => inst_ir2(mut e.out, fe, "  ~0 = or i1 ~1, false", reg_ssa(fe, dst), if target_is_esp_idf(c.target) { "true" } else { "false" })
                 _ => inst_ir2(mut e.out, fe, "  ~0 = add i8 0, ~1", reg_ssa(fe, dst), ir_id("", tag.to_u64()))
             }
         }
@@ -521,20 +522,22 @@ pub fn push_interrupt_set(mut out: str, mut fe: FnEmitter, c: FnCtx) {
     emit_ir1(mut out, fe, "  store i64 ~0, ptr %its_p_~n, align 8\n", n, CONT_STATE_INTERRUPTED_IR)
 }
 
-/// Reserve one 512-byte stack buffer in the function's entry block for Windows check diagnostics.
+/// Reserve one 512-byte stack buffer in the function's entry block for Windows/ESP-IDF check diagnostics.
 priv fn ensure_check_ebuf(mut fe: FnEmitter) {
     for i in 0..fe.allocas.len() {
         if fe.allocas[i].name == "%chk_ebuf" { return }
     }
-    fe.allocas.push(IrAlloca { name: "%chk_ebuf", ty: "[512 x i8]", align: 16 })
+    let align: u64 = if fe.ptr_width is PtrWidth.B32 { 4 } else { 16 }
+    fe.allocas.push(IrAlloca { name: "%chk_ebuf", ty: "[512 x i8]", align })
 }
 
 /// Write one check-failure diagnostic fragment to stderr: `@dprintf(2, ...)` on Unix, or stack
-/// `[512 x i8]` + `@snprintf` + `@__blood_rt_write_err` on Windows (zero `@dprintf` references).
+/// `[512 x i8]` + `@snprintf` + `@__blood_rt_write_err` on Windows/ESP-IDF (zero `@dprintf` references).
 priv fn emit_check_print(mut out: str, mut fe: FnEmitter, id: str, fmt_args: str) {
-    if target_is_windows(fe.target) {
+    if target_lacks_dprintf(fe.target) {
         ensure_check_ebuf(mut fe)
-        emit_ir2(mut out, fe, "  %cwfmt_~0 = call i32 (ptr, i64, ptr, ...) @snprintf(ptr nonnull %chk_ebuf, i64 512, ~1)\n  %cwneg_~0 = icmp slt i32 %cwfmt_~0, 0\n  %cwpos_~0 = select i1 %cwneg_~0, i32 0, i32 %cwfmt_~0\n  %cwbig_~0 = icmp sgt i32 %cwpos_~0, 511\n  %cwcl_~0 = select i1 %cwbig_~0, i32 511, i32 %cwpos_~0\n  %cw64_~0 = zext i32 %cwcl_~0 to i64\n  call void @__blood_rt_write_err(ptr nonnull %chk_ebuf, i64 %cw64_~0)\n", 0, id, fmt_args)
+        let szt: str = if fe.ptr_width is PtrWidth.B32 { "i32" } else { "i64" }
+        emit_ir3(mut out, fe, "  %cwfmt_~0 = call i32 (ptr, ~2, ptr, ...) @snprintf(ptr nonnull %chk_ebuf, ~2 512, ~1)\n  %cwneg_~0 = icmp slt i32 %cwfmt_~0, 0\n  %cwpos_~0 = select i1 %cwneg_~0, i32 0, i32 %cwfmt_~0\n  %cwbig_~0 = icmp sgt i32 %cwpos_~0, 511\n  %cwcl_~0 = select i1 %cwbig_~0, i32 511, i32 %cwpos_~0\n  %cw64_~0 = zext i32 %cwcl_~0 to i64\n  call void @__blood_rt_write_err(ptr nonnull %chk_ebuf, i64 %cw64_~0)\n", 0, id, fmt_args, szt)
     } else {
         emit_ir2(mut out, fe, "  %~0 = call i32 (i32, ptr, ...) @dprintf(i32 2, ~1)\n", 0, id, fmt_args)
     }

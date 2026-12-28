@@ -36,12 +36,13 @@ pub fn target_errno_fn(t: LlvmTarget) -> str {
 
 /// Rewrites a libc symbol name to its target equivalent when two targets share an `os_tag`:
 /// Android shares `os_tag == 0` with Linux while Bionic exports `__errno` instead of glibc's
-/// `__errno_location`, and x86_64 macOS shares `os_tag == 1` with arm64 macOS while libSystem
-/// requires the `$INODE64` suffix on `stat`, `lstat`, `fstat`, and `fstatat` for the 144-byte
-/// 64-bit-inode `struct stat` (arm64 macOS exports only the unsuffixed names). Returns `None`
-/// when no rewrite applies (zero allocation on the hot path). // kaizen:allow-compat
+/// `__errno_location` (and ESP-IDF's newlib does the same behind WASM's tag), and x86_64 macOS
+/// shares `os_tag == 1` with arm64 macOS while libSystem requires the `$INODE64` suffix on
+/// `stat`, `lstat`, `fstat`, and `fstatat` for the 144-byte 64-bit-inode `struct stat` (arm64
+/// macOS exports only the unsuffixed names). Returns `None` when no rewrite applies (zero
+/// allocation on the hot path). // kaizen:allow-compat
 pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
-    if t is LlvmTarget.Aarch64Android && symbol == "__errno_location" {
+    if (t is LlvmTarget.Aarch64Android || target_is_esp_idf(t)) && symbol == "__errno_location" {
         return Option.Some("__errno")
     }
     if t is .X86_64MacOs {
@@ -63,7 +64,7 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
 pub fn target_lacks_c_symbol(t: LlvmTarget, symbol: str) -> bool {
     if target_is_darwin(t) {
         is_linux_only(symbol)
-    } else if target_is_windows(t) || target_is_wasm(t) {
+    } else if target_is_windows(t) || !target_has_process(t) {
         is_darwin_only(symbol) || is_linux_only(symbol)
     } else {
         is_darwin_only(symbol)
@@ -102,6 +103,15 @@ pub fn c_extension_for(t: LlvmTarget, s: BirScalar) -> str {
         CNarrowIntExt.SignZeroExt => llvm_scalar_row(s).c_ext,
         CNarrowIntExt.None => "",
     }
+}
+
+/// The extension attribute a call may trust on a C function's result. GCC for Xtensa returns an
+/// `int8_t` zero-extended or sign-extended and its callers extend it again, so no promise holds
+/// there. WebAssembly hosts return full `i32` values without enforcing C extension.
+pub fn c_ret_extension_for(t: LlvmTarget, s: BirScalar) -> str {
+    if target_is_wasm(t) { return "" }
+    if s == BirScalar.I8 && target_profile(t).arch is .Xtensa { return "" }
+    c_extension_for(t, s)
 }
 
 /// Target-aware C ABI integer extension attribute for an incoming scalar `s` (`@export`/`@c_fn`
@@ -190,13 +200,13 @@ pub fn extern_c_sig(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, sig: CSigna
     let ret: str = match sig.ret {
         CRet.Void => "void"
         CRet.Int { scalar } | CRet.Float { scalar } => {
-            let ext: str = c_incoming_extension_for(t, scalar)
+            let ext: str = c_ret_extension_for(t, scalar)
             if ext.len() > 0 { ext.push(" ") }; ext.push(llvm_scalar(scalar)); ext
         }
         CRet.Handle { nullable: _ } | CRet.NullableCStr => "ptr"
         CRet.TargetInt { kind, signed } => {
             let scalar = c_target_int_scalar(t, kind, signed)
-            let ext: str = c_incoming_extension_for(t, scalar)
+            let ext: str = c_ret_extension_for(t, scalar)
             if ext.len() > 0 { ext.push(" ") }; ext.push(llvm_scalar(scalar)); ext
         }
         CRet.StructVal { def } => {

@@ -379,6 +379,9 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     } else if target is LlvmTarget.Wasm32Wasi {
         // Define write before the stderr helper would declare it as an external.
         push_wasi_stdio(mut out)
+    } else if target_is_esp_idf(target) {
+        // newlib/picolibc and ESP-IDF supply all of these (no POSIX `dprintf`); `_exit` is ESP-IDF's `abort`, which prints a backtrace.
+        push_c_decls(mut decls, ["printf", "fflush", "_exit", "malloc", "posix_memalign", "free", "snprintf", "longjmp", "write", target_errno_fn(target)], target)
     } else {
         push_c_decls(
             mut decls,
@@ -439,12 +442,12 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     push_blame_runtime_for(mut out, link, target)
     push_check_text_writer(mut out, link)
     push_step_global(mut out, mode, target, link)
-    push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports, ignore_site: rt.ignore_site })
+    push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports, ignore_site: rt.ignore_site, target })
     let firewall = cdylib_firewall(mode, target)
     let exit_hook = thread_exit_hook(mode, target)
     let state_opts = StateHelperOptions { with_set: true, process: true, attach_arena: exit_hook }
     push_state_helpers(mut out, link, state_cells(), state_opts, target)
-    push_fail_report(mut out, link, pal)
+    push_fail_report(mut out, link, pal, target)
     let names = trap_names()
     for i in 0..names.len() { push_trap_handler_for(mut out, link, names[i], i + 1, exports, target) }
     push_among_handler_for(mut out, link, exports, pal, target)
@@ -486,11 +489,22 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
         if target_is_windows(target) {
             push_windows_f16_libcalls(mut out)
         }
+        if target_is_esp_idf(target) {
+            push_freestanding_multi3(mut out, link)
+            push_esp_alloc_wrappers(mut out, link)
+            push_esp_task_locals(mut out, link, target)
+            if target_profile(target).arch is TargetArch.Xtensa { push_xtensa_setjmp(mut out) }
+            push_esp_host_runtime(mut out, link, target)
+        }
         if mode is .HostExport && target_is_darwin(target) {
             push_darwin_shared_tls_accessors(mut out)
         }
         push_objc_try_thunk(mut out, target, rt.apple_objc, mode)
         out.push("\n${unit_attrs_for(unit_unwind_for(target, rt.apple_objc, mode), target, rt.target_attrs)}")
+    }
+    if target_profile(target).arch is TargetArch.Xtensa {
+        // LLVM's Xtensa backend calls a `private` function by a name its definition does not have.
+        return std.text.replace(out, "define private ", "define internal ")
     }
     out
 }
@@ -692,6 +706,9 @@ pub fn begin_tracking(mut memo: EmitMemo, target: LlvmTarget) {
 /// Whether `memo` targets Windows while tracking is on; `tracking.target` is meaningful only while `tracking.on` holds.
 priv fn memo_is_windows(memo: EmitMemo) -> bool { memo.tracking.on && target_is_windows(memo.tracking.target) }
 
+/// Whether `memo` targets a platform without POSIX `dprintf` while tracking is on.
+priv fn memo_lacks_dprintf(memo: EmitMemo) -> bool { memo.tracking.on && target_lacks_dprintf(memo.tracking.target) }
+
 /// Whether `rows` already holds this symbol's digest, so a repeated definition is recorded once.
 pub fn has_shared_row(rows: Vec<UnitSharedSym>, sym: str, body: str) -> bool {
     for old in rows { if old.sym == sym && old.body == body { break true } } else { false }
@@ -744,14 +761,17 @@ pub fn track_tls(mut memo: EmitMemo, symbols: Vec<str>) {
 /// the next open (or `glue_close`) closes it into an `IrGlueDef`: no header is ever written as text
 /// and no body is read back. `types` are the named types the writer's Blood types spell
 /// ([[glue_types_of]]), shared by every definition written for them. `comdat` is the target's
-/// (ELF) grouping.
-pub struct GlueOut { defs: Vec<IrGlueDef> = Vec.new(), head: Option<IrGlueHead> = Option.None, body: str = "", uses: Vec<str> = Vec.new(), types: Vec<str> = Vec.new(), comdat: bool }
+/// (ELF) grouping. `align_loops` is off for ESP-IDF, whose linker script takes no function aligned
+/// past 32 bytes.
+pub struct GlueOut { defs: Vec<IrGlueDef> = Vec.new(), head: Option<IrGlueHead> = Option.None, body: str = "", uses: Vec<str> = Vec.new(), types: Vec<str> = Vec.new(), comdat: bool, align_loops: bool = true }
 
-pub fn glue_out(target: LlvmTarget) -> GlueOut { GlueOut { comdat: target_profile(target).uses_comdat() } }
+pub fn glue_out(target: LlvmTarget) -> GlueOut { GlueOut { comdat: target_profile(target).uses_comdat(), align_loops: !target_is_esp_idf(target) } }
 
 pub fn glue_open(mut out: GlueOut, mut memo: EmitMemo, move head: IrGlueHead) {
     glue_close(mut out, mut memo)
-    out.head = Option.Some(head)
+    let placed = head
+    if !out.align_loops { placed.looped = false }
+    out.head = Option.Some(placed)
 }
 
 /// The open definition's body names global `sym` (`@name`).

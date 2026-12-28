@@ -193,19 +193,22 @@ priv const BASE_DECL_FREE_NONLAZY: str = base_c_decl_line_nonlazy("free")
 /// Pre-baked `const` lines avoid const-array retains and 23 per-unit string allocations.
 pub fn base_unit_c_decls_for(target: LlvmTarget) -> Vec<EmitRow> {
     let win = target_is_windows(target)
+    let no_dprintf = target_lacks_dprintf(target)
     let is_b32 = target_ptr_width(target) is PtrWidth.B32
     let nonlazy = target_uses_nonlazybind(target)
-    let out: Vec<EmitRow> = Vec.with_capacity(if win { 20 } else { 23 })
+    let out: Vec<EmitRow> = Vec.with_capacity(if win { 20 } else if no_dprintf { 22 } else { 23 })
     let row_kind = RowKind.Declare { kind: .RuntimeFn }
     out.push(EmitRow {
         kind: row_kind, key: "@strtod",
         text: if nonlazy { BASE_DECL_STRTOD_NONLAZY } else { BASE_DECL_STRTOD },
     })
-    if !win {
+    if !no_dprintf {
         out.push(EmitRow {
             kind: row_kind, key: "@dprintf",
             text: if nonlazy { BASE_DECL_DPRINTF_NONLAZY } else { BASE_DECL_DPRINTF },
         })
+    }
+    if !win {
         out.push(EmitRow {
             kind: row_kind, key: "@dup2",
             text: if nonlazy { BASE_DECL_DUP2_NONLAZY } else { BASE_DECL_DUP2 },
@@ -612,7 +615,7 @@ priv fn push_blame_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, memo: EmitMem
 priv fn format_unit_attr_row(group: u16, unwind: UnitUnwind, target: LlvmTarget, mode: LocateMode, target_attrs: TargetCpuAttrs, sanitizer: Sanitizer, extra_attrs: str) -> EmitRow {
     let eff_unwind: UnitUnwind = if locate_line_tables(mode) && unwind is UnitUnwind.None { UnitUnwind.Tables } else { unwind }
     let san: str = match sanitizer.ir_attr() { .Some(attr) => " ${attr}", .None => "" }
-    let fp: str = if mode is LocateMode.Profile || sanitizer.requires_frame_pointer() { "all" } else { "non-leaf" }
+    let fp: str = if unit_frame_pointer_none(target) { "none" } else if mode is LocateMode.Profile || sanitizer.requires_frame_pointer() { "all" } else { "non-leaf" }
     let probe = unit_stack_probe_attrs(target)
     let suffix = target_cpu_attr_suffix(target_attrs)
     EmitRow { kind: RowKind.Named, key: "attributes #${group}", text: "attributes #${group} = { ${unit_unwind_words(eff_unwind)}${san} \"frame-pointer\"=\"${fp}\" ${UNIT_ATTR_FP_MATH}${probe}${suffix}${extra_attrs} }\n" }

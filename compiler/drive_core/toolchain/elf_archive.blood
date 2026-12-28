@@ -1,4 +1,4 @@
-/// Deterministic Linux ELF static archives (`--staticlib`) via `llvm-ar` (or GNU `ar` on Linux),
+/// Deterministic Linux and ESP-IDF ELF static archives (`--staticlib`) via `llvm-ar` (or GNU `ar` on Linux),
 /// mirroring Apple's `libtool` + `ld -r` path in `link_apple.blood`.
 namespace blood.drive_core;
 
@@ -157,6 +157,16 @@ pub fn elf_staticlib_prelink_argv(rsp: str, out: str, force_group_alloc: bool, p
     argv
 }
 
+/// Sends an ESP-IDF archive's own heap calls to the 16-byte-aligned wrappers in its runtime
+/// (`push_esp_alloc_wrappers`): ESP-IDF's `malloc` promises only 4, and Blood relies on 16. Its
+/// thread-locals go to the runtime too (`push_esp_task_locals`), which finds them much sooner than
+/// libgcc does.
+priv const ESP_WRAP_ARGS: [str; 4] = ["--wrap=malloc", "--wrap=calloc", "--wrap=realloc", "--wrap=__emutls_get_address"];
+
+/// The call that sets up the FreeRTOS tasks of an ESP-IDF archive (`push_esp_host_runtime`), kept
+/// global beside [[CDYLIB_HOST_HOOKS]].
+priv const ESP_TASKS_CONFIG_SYM: str = "blood_tasks_config";
+
 /// Whether `plan` carries ThinLTO or FullLTO bitcode that must be lowered to a native ELF
 /// relocatable object with `ld.lld -r` before archiving (or before GNU `ld -r`).
 priv fn elf_staticlib_needs_lto_prelink(plan: LinkPlan) -> bool {
@@ -232,11 +242,11 @@ priv fn elf_run_tool(at: str, prog: str, argv: Vec<str>) needs { std.os.Libc } f
     link_run_tool(cmd, at, Option<Target>.None)?
 }
 
-/// Build a deterministic Linux ELF `.a` archive (with symbol table) at `plan.out_path`.
+/// Build a deterministic Linux or ESP-IDF ELF `.a` archive (with symbol table) at `plan.out_path`.
 /// Plain non-LTO archives pack every object via `ar rcsD` and `@rsp` ([[link_rsp_text]]). When
 /// LTO is active (`--lto thin|full`), objects are first lowered to a single native PIC relocatable
 /// object via `ld.lld -r` so GNU `ld` can consume the archive without an LLVM bitcode plugin. With
-/// `--rt-prefix`, the partial-linked object is localized with `--keep-global-symbols` and its five
+/// `--rt-prefix` (and always for ESP-IDF, which renames no hook), the partial-linked object is localized with `--keep-global-symbols` and its five
 /// host hooks renamed with `--redefine-sym` (dissolving COMDAT groups via GNU `ld -r
 /// --force-group-allocation` when falling back to GNU `objcopy`). Prelinked members use a fixed
 /// `prelink.o` basename inside an exclusive staging directory so no pid or nonce leaks into the
@@ -251,6 +261,8 @@ priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str
         fail LinkFault.Spawn { at: "archive ${plan.out_path}", path: "llvm-ar ($hint)" }
     }
     let pfx = rt_prefix_effective(plan.rt_prefix)
+    // An ESP-IDF image links one namespace, so the runtime's own `pthread_*` and `_exit` stay local.
+    let localize = pfx != "" || plan.target.is_esp_idf()
     let need_lto = elf_staticlib_needs_lto_prelink(plan)
     let lto_ld_opt: Option<str> = Option.None
     let oc_opt: Option<ElfObjcopy> = Option.None
@@ -264,7 +276,7 @@ priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str
         }
         lto_ld_opt = Option.Some(lld_path)
     }
-    if pfx != "" {
+    if localize {
         let Option.Some(oc) = elf_staticlib_objcopy_program(plan.target, cc_path) else {
             let same_linux = std.os.target() is .Linux && plan.target.arch() == host_target().arch()
             let hint = if same_linux {
@@ -307,11 +319,11 @@ priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str
     created_rsp = true
 
     let ar_input = "@${scratch.rsp}"
-    if pfx != "" || need_lto {
+    if localize || need_lto {
         std.os.mkdir(stage_dir, 448u32)?
         created_stage_dir = true
         let prelink_obj = path_join_sep(stage_dir, "prelink.o")
-        let prelink_out = if pfx != "" { path_join_sep(stage_dir, "raw.o") } else { prelink_obj.clone() }
+        let prelink_out = if localize { path_join_sep(stage_dir, "raw.o") } else { prelink_obj.clone() }
         if need_lto {
             let Option.Some(lto_ld) = lto_ld_opt else {
                 fail LinkFault.Cc { at: "prelink ${plan.out_path}", exit: 1u32, stderr: "missing ld.lld" }
@@ -331,13 +343,16 @@ priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str
             let Option.Some(ld_tool) = ld_opt else {
                 fail LinkFault.Cc { at: "prelink ${plan.out_path}", exit: 1u32, stderr: "missing ELF linker" }
             }
-            elf_run_tool("prelink ${plan.out_path}", ld_tool.path, elf_staticlib_prelink_argv(scratch.rsp, prelink_out, ld_tool.force_group_alloc, ld_tool.is_llvm))?
+            let argv = elf_staticlib_prelink_argv(scratch.rsp, prelink_out, ld_tool.force_group_alloc, ld_tool.is_llvm)
+            if plan.target.is_esp_idf() { for w in ESP_WRAP_ARGS { argv.push(w.clone()) } }
+            elf_run_tool("prelink ${plan.out_path}", ld_tool.path, argv)?
         }
-        if pfx != "" {
+        if localize {
             let Option.Some(oc) = oc_opt else {
                 fail LinkFault.Cc { at: "prelink ${plan.out_path}", exit: 1u32, stderr: "missing ELF objcopy" }
             }
             let exports: Vec<str> = plan.export_symbols.clone() ?? []
+            if plan.target.is_esp_idf() { exports.push(ESP_TASKS_CONFIG_SYM.clone()) }
             let keep_list = path_join_sep(stage_dir, "keep.list")
             let loc_obj = path_join_sep(stage_dir, "loc.o")
             write_rsp_exclusive(keep_list, elf_staticlib_keep_list(exports))?
@@ -346,8 +361,12 @@ priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str
             // `objcopy` evaluates it against post-rename names.
             elf_run_tool("localize ${plan.out_path}", oc.path, elf_staticlib_localize_argv(keep_list, prelink_out, loc_obj))?
             std.os.unlink_quiet(prelink_out)
-            elf_run_tool("redefine ${plan.out_path}", oc.path, elf_staticlib_redefine_argv(pfx, loc_obj, prelink_obj))?
-            std.os.unlink_quiet(loc_obj)
+            if pfx != "" {
+                elf_run_tool("redefine ${plan.out_path}", oc.path, elf_staticlib_redefine_argv(pfx, loc_obj, prelink_obj))?
+                std.os.unlink_quiet(loc_obj)
+            } else {
+                std.os.rename(loc_obj, prelink_obj)?
+            }
         }
         ar_input = safe_arg_path(prelink_obj)
     }

@@ -800,7 +800,7 @@ priv fn wait_block(
         .Backoff { max_ns, .. } => .Some(max_ns),
     }
     let fibers = chan_fibers_on()
-    let wasm = std.os.target_os() == 3
+    let wasm = !std.rt.host_blocks()
     let until = wait_min_opt(scan.due, dl)
     // A mixed backoff (`max_ns` set) always claims `WAIT_TAG_RECHECK` so the caller's next scan
     // arbitrates all ready sources (including descriptors) in list order.

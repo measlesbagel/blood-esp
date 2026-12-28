@@ -263,6 +263,8 @@ pub enum IntrinsicId {
     /// to `OffsetOf<T>(field_idx: u64)` so CFG operands match `Slot.Index` / `Want.Index`. Appended
     /// after `VolatileStoreAt` so existing `IntrinsicId` wire ordinals stay unchanged.
     OffsetOf,
+    /// Whether the target runs under an RTOS that schedules threads without an operating system.
+    TargetRtos,
 }
 
 pub struct Row {
@@ -452,6 +454,7 @@ priv const ROW_STATE_ABI_HI: Row = Row { id: IntrinsicId.StateAbiHi, total: true
 priv const ROW_RT_SLICE_PTR: Row = Row { id: IntrinsicId.RtSlicePtr, total: true, deterministic: false, worker_sync: true, result: Slot.Absent, args: [Slot.AnyView], transient: true, caps: blood.Cap.Unsafe.bit(), types: [Want.Slice], ret: Want.Index }
 priv const ROW_RT_SLICE_MUT_AT: Row = Row { id: IntrinsicId.RtSliceMutAt, total: true, deterministic: false, worker_sync: true, result: Slot.Absent, args: [Slot.AnyView], caps: blood.Cap.Unsafe.bit(), types: [Want.Index], ret: Want.PlacedSlice }
 priv const ROW_TARGET_OS_ENUM: Row = Row { id: IntrinsicId.TargetOsEnum, total: true, deterministic: true, result: Slot.Absent, args: [], target_abi: true, types: [], ret: Want.TargetOsEnum }
+priv const ROW_TARGET_RTOS: Row = Row { id: IntrinsicId.TargetRtos, total: true, deterministic: true, result: Slot.Absent, args: [], target_abi: true, types: [], ret: Want.Bool }
 priv const ROW_SIMD_UDOT: Row = Row { id: IntrinsicId.SimdUdot, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView, Slot.AnyView], types: [Want.SimdAny, Want.SimdAny, Want.SimdAny], ret: Want.SimdAny }
 priv const ROW_SIMD_SDOT: Row = Row { id: IntrinsicId.SimdSdot, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView, Slot.AnyView], types: [Want.SimdAny, Want.SimdAny, Want.SimdAny], ret: Want.SimdAny }
 priv const ROW_SIMD_MADD: Row = Row { id: IntrinsicId.SimdMadd, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView], types: [Want.SimdAny, Want.SimdAny], ret: Want.SimdAny }
@@ -496,7 +499,7 @@ priv const ROW_VOLATILE_LOAD_AT: Row = Row { id: .VolatileLoadAt, total: false, 
 priv const ROW_VOLATILE_STORE_AT: Row = Row { id: .VolatileStoreAt, total: false, deterministic: false, result: .Absent, args: [.AnyView, .AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Index, .Uint], ret: .Unit }
 priv const ROW_OFFSET_OF: Row = Row { id: .OffsetOf, total: true, deterministic: true, result: .Index, args: [.Index], transient: true, target_abi: true, types: [.Index], ret: .Index }
 
-pub const ROWS: [Row; 172] = [
+pub const ROWS: [Row; 173] = [
     ROW_SIZE_OF, ROW_ALIGN_OF, ROW_ATOMIC_ADDR, ROW_ATOMIC_COMPARE_EXCHANGE, ROW_ATOMIC_COMPARE_EXCHANGE_AT, ROW_ATOMIC_FENCE,
     ROW_ATOMIC_FETCH_ADD, ROW_ATOMIC_FETCH_ADD_AT, ROW_ATOMIC_FETCH_AND, ROW_ATOMIC_FETCH_AND_AT, ROW_ATOMIC_FETCH_OR, ROW_ATOMIC_FETCH_OR_AT,
     ROW_ATOMIC_FETCH_SUB, ROW_ATOMIC_FETCH_SUB_AT, ROW_ATOMIC_INTO_INNER, ROW_ATOMIC_LOAD, ROW_ATOMIC_LOAD_AT, ROW_ATOMIC_STORE,
@@ -529,7 +532,7 @@ pub const ROWS: [Row; 172] = [
     ROW_CPU_HAS, ROW_INTERRUPT_TAKE,
     ROW_BUF_PUSH_WITHIN_CAP, ROW_SLICE_SPLIT_AT_MUT,
     ROW_VOLATILE_LOAD_AT, ROW_VOLATILE_STORE_AT,
-    ROW_OFFSET_OF,
+    ROW_OFFSET_OF, ROW_TARGET_RTOS,
 ]
 
 /// Packed copy metadata word per intrinsic row, derived at compile time from `ROWS` so
@@ -547,11 +550,11 @@ priv const META_TOTAL: u64 = 1 << 8
 priv const META_DETERMINISTIC: u64 = 1 << 9
 priv const META_TARGET_ABI: u64 = 1 << 10
 
-priv const ROW_META: [u64; 172] = {
-    let out: [u64; 172] = [0; 172]
+priv const ROW_META: [u64; 173] = {
+    let out: [u64; 173] = [0; 173]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
-    for k in 0..172 {
+    for k in 0..173 {
         let r = rows[k]
         let argc = r.args.len()
         let _ = out[if argc <= 10 { 0 } else { out.len }]
@@ -581,8 +584,8 @@ priv const ROW_META: [u64; 172] = {
 
 /// Pure copy 1-byte ordinal-to-id table derived at compile time from `ROWS`, so `from_ordinal`
 /// reads `.rodata` directly without copying or retaining the non-copy `ROWS` array.
-priv const ROW_IDS: [IntrinsicId; 172] = {
-    let out: [IntrinsicId; 172] = [.SizeOf; 172]
+priv const ROW_IDS: [IntrinsicId; 173] = {
+    let out: [IntrinsicId; 173] = [.SizeOf; 173]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
     for k in 0..out.len {
@@ -650,7 +653,7 @@ pub fn row_at(id: IntrinsicId) -> Row {
         IntrinsicId.CurrentTid => ROW_CURRENT_TID, IntrinsicId.TargetOs => ROW_TARGET_OS, IntrinsicId.TypeIdLo => ROW_TYPE_ID_LO,
         IntrinsicId.TypeIdHi => ROW_TYPE_ID_HI, IntrinsicId.StateAbiLo => ROW_STATE_ABI_LO, IntrinsicId.StateAbiHi => ROW_STATE_ABI_HI,
         IntrinsicId.RtSlicePtr => ROW_RT_SLICE_PTR, IntrinsicId.RtSliceMutAt => ROW_RT_SLICE_MUT_AT,
-        IntrinsicId.TargetOsEnum => ROW_TARGET_OS_ENUM, IntrinsicId.SimdUdot => ROW_SIMD_UDOT,
+        IntrinsicId.TargetOsEnum => ROW_TARGET_OS_ENUM, IntrinsicId.TargetRtos => ROW_TARGET_RTOS, IntrinsicId.SimdUdot => ROW_SIMD_UDOT,
         IntrinsicId.SimdSdot => ROW_SIMD_SDOT, IntrinsicId.SimdMadd => ROW_SIMD_MADD,
         IntrinsicId.SimdWidenU8 => ROW_SIMD_WIDEN_U8, IntrinsicId.SimdWidenI8 => ROW_SIMD_WIDEN_I8,
         IntrinsicId.ClmulU64 => ROW_CLMUL_U64,
@@ -771,6 +774,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "load_u64_le" => Option.Some(IntrinsicId.LoadU64Le), "rotate_left" => Option.Some(IntrinsicId.RotateLeft),
             "rt_load_u64" => Option.Some(IntrinsicId.RtLoadU64), "rt_store_u8" => Option.Some(IntrinsicId.RtStoreU8), "simd_alignr" => Option.Some(IntrinsicId.SimdAlignr), "simd_select" => Option.Some(IntrinsicId.SimdSelect),
             "rt_tls_addr" => Option.Some(IntrinsicId.RtTlsAddr), "current_tid" => Option.Some(IntrinsicId.CurrentTid),
+            "target_rtos" => Option.Some(IntrinsicId.TargetRtos),
             _ => Option.None
         },
         12 => match text {
