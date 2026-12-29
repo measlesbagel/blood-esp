@@ -283,6 +283,16 @@ pub fn push_copy(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut me
             if shared && owns_buf(m, ty, mut memo.abi) && !moving(fe, c, m, mut memo.abi, src) { fail BodyGap { reason: "an acquiring copy between registers homed in one storage" } }
             finish_copy(mut out, mut fe, c, m, mut memo, src, "%areg_$dst", CopyMode.Move)?
         }
+    } else if word_range_reg_u32(fe.word_range, dst) {
+        let d = fe.frame.regs[dst.to_u64()]
+        if word_range_reg_u32(fe.word_range, src) {
+            let sw = word32_ssa(fe, src)
+            inst_ir2(mut out, fe, "  ~0.w = select i1 true, i32 ~1, i32 ~1", d, sw)
+            inst_ir1(mut out, fe, "  ~0 = zext i32 ~0.w to i64", d)
+        } else {
+            out.push("  "); out.push(d); out.push(" = select i1 true, "); push_ty_fast(mut out, m, mut memo, ty); out.push(" "); out.push(fe.frame.regs[src.to_u64()]); out.push(", "); push_ty_fast(mut out, m, mut memo, ty); out.push(" "); out.push(fe.frame.regs[src.to_u64()]); push_inst_end(mut out, fe)
+            inst_ir1(mut out, fe, "  ~0.w = trunc i64 ~0 to i32", d)
+        }
     } else { out.push("  "); out.push(fe.frame.regs[dst.to_u64()]); out.push(" = select i1 true, "); push_ty_fast(mut out, m, mut memo, ty); out.push(" "); out.push(fe.frame.regs[src.to_u64()]); out.push(", "); push_ty_fast(mut out, m, mut memo, ty); out.push(" "); out.push(fe.frame.regs[src.to_u64()]); push_inst_end(mut out, fe) }
 }
 

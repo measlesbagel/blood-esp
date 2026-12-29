@@ -201,6 +201,8 @@ pub struct FnEmitter {
     pub active_alias_md: str = ""
     /// Active stackless suspend call descriptor during continuation-split lowering (`None` otherwise).
     pub cont_call: Option<ContActiveCall> = Option<ContActiveCall>.None
+    /// Proven 32-bit value-range narrowing plan for `u64` registers and plain local slots on ESP-IDF.
+    pub word_range: WordRangePlan = WordRangePlan {}
     priv clmul_override: ClmulOverride = .Auto
     priv clmul_twin_callees: Vec<u32> = []
 }
@@ -595,11 +597,16 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                     out.push("  store i1 false, ptr %full_"); out.push_u64(idu); out.push(", align 1"); push_inst_end(mut out, fe)
                 }
             } else if homes.slots[idu] is SlotHome.Own {
-                let sl = layout_or_gap(m, mut memo.abi, slot.ty, "slot $id")?
-                let align = sl.align
-                fn_frame_charge(mut frame_bytes, mut frame_align, sl.size, align, "slot $id")?
                 let sname = static_slot_name(idu)
-                out.push("  "); out.push(sname); out.push(" = alloca "); push_mem_ty(mut out, m, mut memo, slot.ty); out.push(", align "); out.push_u64(align); push_inst_end(mut out, fe)
+                if word_range_slot_u32(fe.word_range, id) {
+                    fn_frame_charge(mut frame_bytes, mut frame_align, 4u64, 4u64, "slot $id")?
+                    out.push("  "); out.push(sname); out.push(" = alloca i32, align 4"); push_inst_end(mut out, fe)
+                } else {
+                    let sl = layout_or_gap(m, mut memo.abi, slot.ty, "slot $id")?
+                    let align = sl.align
+                    fn_frame_charge(mut frame_bytes, mut frame_align, sl.size, align, "slot $id")?
+                    out.push("  "); out.push(sname); out.push(" = alloca "); push_mem_ty(mut out, m, mut memo, slot.ty); out.push(", align "); out.push_u64(align); push_inst_end(mut out, fe)
+                }
                 if slot.guarded {
                     fn_frame_charge(mut frame_bytes, mut frame_align, 1u64, 1u64, "slot $id guard")?
                     out.push("  %full_"); out.push_u64(idu); out.push(" = alloca i1, align 1"); push_inst_end(mut out, fe)
@@ -829,6 +836,9 @@ pub fn fn_bind_params(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMe
                 out.push("  "); out.push(ptr); out.push(" = extractvalue { ptr, i64 } "); out.push(an); out.push(", 0"); push_inst_end(mut out, fe)
                 out.push("  "); out.push(len); out.push(" = extractvalue { ptr, i64 } "); out.push(an); out.push(", 1"); push_inst_end(mut out, fe)
                 push_moved_slice_len_assume(mut out, fe, m, mut memo, p.ty, i, len)
+                if loads_32_bit_lens(fe) && slice_param_elem_size(m, mut memo, p.ty) is Option.Some(es) && es > 0u64 {
+                    inst_ir1(mut out, fe, "  ~0.w = trunc i64 ~0 to i32", len)
+                }
             }
             .SsaView | .IndirectPtr | .Dead => ()
             SlotStorage.Ptr { name } => match abi.params[i] {

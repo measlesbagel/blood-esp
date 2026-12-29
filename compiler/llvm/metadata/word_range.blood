@@ -1,0 +1,745 @@
+/// Proven 32-bit value range analysis for 32-bit ESP-IDF targets (`esp32c3`, `esp32p4`, `esp32s3`).
+///
+/// Blood indexes and counts in `u64`, and LLVM's RV32/Xtensa backends do not narrow 64-bit loop
+/// induction variables or checked 64-bit arithmetic back to native 32-bit words. This pass proves
+/// sound unsigned upper bounds `<= u32.MAX` (`0xFFFF_FFFF`) on `u64` registers and plain local
+/// slots via top-down monotonic fixed-point propagation (including counted loops guarded by
+/// `< bound32` and monotone non-increasing countdown/shift/divide loops), allowing the LLVM body
+/// emitter to allocate proven-32-bit slots as `alloca i32`, keep loop PHIs in `i32`, and emit
+/// 32-bit compares, bounds checks, GEPs, and hardware `udiv`/`urem i32` while preserving exact
+/// `u64` semantics.
+namespace compiler;
+
+priv const WORD32_MAX: u64 = 4294967295u64
+priv const WORD32_UNKNOWN: u64 = 18446744073709551615u64
+priv const WORD32_MAX_ITERS: u64 = 8u64
+
+/// Per-function 32-bit narrowing facts for `u64` registers and eligible local slots.
+pub struct WordRangePlan {
+    pub active: bool = false
+    /// `true` when `u64` register `r` is proven `0 <= val <= u32.MAX` and has an `i32` shadow.
+    pub reg_u32: buf<bool> = std.buf.new()
+    /// `true` when plain local/temp `u64` slot `s` is proven `0 <= val <= u32.MAX` on every write
+    /// and is allocated as `alloca i32, align 4`.
+    pub slot_u32: buf<bool> = std.buf.new()
+    /// `true` when `u64` add `dst` is proven `lhs + rhs <= u32.MAX` (emits `add nuw i32`).
+    pub add_u32: buf<bool> = std.buf.new()
+    /// `true` when `u64` mul `dst` is proven `lhs * rhs <= u32.MAX` (emits `mul nuw i32`).
+    pub mul_u32: buf<bool> = std.buf.new()
+    /// `true` when `u64` shl `dst` is proven `lhs << rhs <= u32.MAX` with `rhs < 32` (emits `shl nuw i32`).
+    pub shl_u32: buf<bool> = std.buf.new()
+}
+
+pub fn word_range_empty() -> WordRangePlan { WordRangePlan {} }
+
+@inline
+pub fn word_range_reg_u32(wr: WordRangePlan, reg: u32) -> bool {
+    wr.active && reg.to_u64() < wr.reg_u32.len() && wr.reg_u32.get(reg.to_u64())
+}
+
+@inline
+pub fn word_range_slot_u32(wr: WordRangePlan, slot: u32) -> bool {
+    wr.active && slot.to_u64() < wr.slot_u32.len() && wr.slot_u32.get(slot.to_u64())
+}
+
+@inline
+pub fn word_range_add_u32(wr: WordRangePlan, reg: u32) -> bool {
+    wr.active && reg.to_u64() < wr.add_u32.len() && wr.add_u32.get(reg.to_u64())
+}
+
+@inline
+pub fn word_range_mul_u32(wr: WordRangePlan, reg: u32) -> bool {
+    wr.active && reg.to_u64() < wr.mul_u32.len() && wr.mul_u32.get(reg.to_u64())
+}
+
+@inline
+pub fn word_range_shl_u32(wr: WordRangePlan, reg: u32) -> bool {
+    wr.active && reg.to_u64() < wr.shl_u32.len() && wr.shl_u32.get(reg.to_u64())
+}
+
+/// The `i32` operand text for a proven-32-bit `u64` register `reg`: either an immediate decimal
+/// literal (for constants `<= u32.MAX`) or `${fe.frame.regs[reg]}.w` (matching `push_len_load`,
+/// `slice_len_assumes`, and narrowed producers).
+pub fn word32_ssa(fe: FnEmitter, reg: u32) -> str {
+    if reg_const(fe, reg) is Option.Some(BirLiteral.Scalar { scalar: BirScalar.U64, bits }) && bits <= WORD32_MAX {
+        return ir_id("", bits)
+    }
+    "${fe.frame.regs[reg.to_u64()]}.w"
+}
+
+pub fn wr_is_u64_ty(m: BirModule, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U64 }
+}
+
+priv fn wr_min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn wr_max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// Upper bound of a non-ZST slice/buf/str length on a 32-bit target (`slice_len_max(.B32, es)`),
+/// or `WORD32_UNKNOWN` for ZST or non-container types.
+priv fn wr_container_len_max(m: BirModule, mut abi: AbiMemo, ty: u32) -> u64 {
+    if ty.to_u64() >= m.types.len() { return WORD32_UNKNOWN }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Slice { elem } | BirTypeNode.Buf { elem } => {
+            let es = type_size_align(m, mut abi, elem).size
+            if es > 0u64 { slice_len_max(PtrWidth.B32, es) } else { WORD32_UNKNOWN }
+        }
+        BirTypeNode.Str => WORD32_MAX
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => wr_container_len_max(m, mut abi, elem)
+        _ => WORD32_UNKNOWN
+    }
+}
+
+/// Resolves the type of `place` in `f` (walking projections) so `SliceLen`/`BufLen` know element size.
+priv fn wr_place_ty(f: BirFunction, place: BirPlace) -> u32 {
+    if place.projections.len() == 0u64 {
+        let su = place.root.to_u64()
+        return if su < f.slots.len() { f.slots[su].ty } else { 0u32 }
+    }
+    projection_ty(place.projections[place.projections.len() - 1u64])
+}
+
+/// One validated single-entry natural loop header guard `slot < bound_reg` (or `<=`): every
+/// `LoadPlace(slot)` inside `body` (outside `header`) before any write to `slot` in `body`, and
+/// every use of the header's SSA `lo_reg` inside `body \ {header}`, is strictly below `bound_reg`
+/// (or `<= bound_reg`).
+priv struct WrLoopBound {
+    priv slot: u32
+    priv lo_reg: u32
+    priv bound_reg: u32
+    priv strict: bool
+    priv header: u64
+    priv body: buf<bool>
+}
+
+/// Verify that `body` is a single-entry natural loop headed at `hu`: block 0 cannot enter the body
+/// bypassing `hu`, and every edge into any `b in body \ {hu}` originates inside `body`.
+priv fn wr_is_single_entry_loop(blocks: Vec<DebugBlock>, hu: u64, body: buf<bool>) -> bool {
+    let nb = blocks.len()
+    if hu != 0u64 && nb > 0u64 && body.get(0u64) { return false }
+    for p in 0u64..nb {
+        if body.get(p) { continue }
+        for e in blocks[p].edges {
+            let eu = e.to_u64()
+            if eu < nb && eu != hu && body.get(eu) { return false }
+        }
+    }
+    true
+}
+
+/// Collect single-entry natural loops whose header guards `load(slot) < bound_reg` (or `<=`) on an
+/// eligible plain `u64` slot that is never written in the header itself and has safe
+/// single-step-per-iteration writes in the loop body.
+priv fn wr_collect_loop_bounds(
+    f: BirFunction, m: BirModule, ops: Vec<BirOp>, start: buf<u64>,
+    blocks: Vec<DebugBlock>, slot_elig: buf<bool>, reg_single_def: buf<bool>,
+) -> Vec<WrLoopBound> {
+    let out: Vec<WrLoopBound> = []
+    let edges = backedges(blocks)
+    if edges.len() == 0u64 { return out }
+    let nb = blocks.len()
+    let (h_counts, h_latches) = group_backedges_by_header(nb, edges)
+    let (pred_off, pred_from) = if nb > 8u64 { build_pred_csr(blocks) } else { (std.buf.new<u64>(), std.buf.new<u32>()) }
+    let seen: Set<u32> = Set.new()
+    for edge in edges {
+        let h = edge.header
+        if !seen.insert(h) { continue }
+        let hu = h.to_u64()
+        if hu >= nb { continue }
+        let BirTerminator.Branch { cond, then_bb, else_bb, .. } = f.blocks[hu].term else { continue }
+        let latches: Vec<u32> = [h_latches.get(k) for k in h_counts.get(hu)..h_counts.get(hu + 1u64)]
+        let body = if nb > 8u64 { loop_body_with_preds(nb, pred_off, pred_from, h, latches) } else { loop_body(blocks, h, latches) }
+        if !wr_is_single_entry_loop(blocks, hu, body) { continue }
+        let tu = then_bb.to_u64()
+        let eu = else_bb.to_u64()
+        let then_in = tu < nb && body.get(tu)
+        let else_in = eu < nb && body.get(eu)
+        if then_in == else_in { continue }
+        // Find the comparison defining `cond` inside header `h`.
+        let h0 = start.get(hu)
+        let hn = f.blocks[hu].insts.len()
+        let cmp_idx: u64 = hn
+        for j in 0u64..hn {
+            if ops[h0 + j] is BirOp.Binary { dst, .. } && dst == cond { cmp_idx = j; break }
+        }
+        if cmp_idx == hn { continue }
+        let BirOp.Binary { operand_ty, op: bin, lhs, rhs, .. } = ops[h0 + cmp_idx] else { continue }
+        if !wr_is_u64_ty(m, operand_ty) { continue }
+        let (lo_r, hi_r, strict): (u32, u32, bool) = if then_in {
+            match bin {
+                BirBinOp.Lt => (lhs, rhs, true)
+                BirBinOp.Le => (lhs, rhs, false)
+                BirBinOp.Gt => (rhs, lhs, true)
+                BirBinOp.Ge => (rhs, lhs, false)
+                _ => continue
+            }
+        } else {
+            match bin {
+                BirBinOp.Ge => (lhs, rhs, true)
+                BirBinOp.Gt => (lhs, rhs, false)
+                BirBinOp.Le => (rhs, lhs, true)
+                BirBinOp.Lt => (rhs, lhs, false)
+                _ => continue
+            }
+        }
+        if hi_r.to_u64() >= reg_single_def.len() || !reg_single_def.get(hi_r.to_u64()) { continue }
+        if lo_r.to_u64() >= reg_single_def.len() || !reg_single_def.get(lo_r.to_u64()) { continue }
+        // `lo_r` must be a whole-slot `LoadPlace` of an eligible `u64` slot inside header `h`
+        // with no writes to that slot in `h`.
+        let lo_slot_opt: Option<u32> = Option.None
+        for j in 0u64..cmp_idx {
+            if ops[h0 + j] is BirOp.LoadPlace { dst, place } && dst == lo_r && place.projections.len() == 0u64 {
+                lo_slot_opt = Option.Some(place.root)
+                break
+            }
+        }
+        let Option.Some(slot) = lo_slot_opt else { continue }
+        let su = slot.to_u64()
+        if su >= slot_elig.len() || !slot_elig.get(su) { continue }
+        let hdr_writes = for j in 0u64..hn {
+            if ops[h0 + j] is BirOp.StorePlace { place, .. } && place.root == slot { break true }
+        } else { false }
+        if hdr_writes { continue }
+        let write_blocks: Vec<u64> = []
+        let all_latches = true
+        for b in 0u64..nb {
+            if b == hu || !body.get(b) { continue }
+            let b0 = start.get(b)
+            let bn = f.blocks[b].insts.len()
+            let has_w = for j in 0u64..bn {
+                if ops[b0 + j] is BirOp.StorePlace { place, .. } && place.root == slot { break true }
+            } else { false }
+            if has_w {
+                write_blocks.push(b)
+                if !(f.blocks[b].term is BirTerminator.Jump { target } && target == h) { all_latches = false }
+            }
+        }
+        if write_blocks.len() == 0u64 { continue }
+        if write_blocks.len() > 1u64 && !all_latches { continue }
+        out.push(WrLoopBound { slot, lo_reg: lo_r, bound_reg: hi_r, strict, header: hu, body })
+    }
+    out
+}
+
+/// Tightens `cur` for SSA register `reg` when evaluated inside `block` (`b != lb.header && lb.body[b]`)
+/// of any enclosing validated loop guard whose header tested `reg < bound_reg` (or `<=`).
+priv fn wr_body_reg_bound(loop_bounds: Vec<WrLoopBound>, block: u64, reg: u32, cur: u64, max_reg: buf<u64>) -> u64 {
+    let best = cur
+    for lb in loop_bounds {
+        if lb.lo_reg == reg && block != lb.header && lb.body.get(block) {
+            let bmax = max_reg.get(lb.bound_reg.to_u64())
+            if bmax <= WORD32_MAX {
+                let lim = if lb.strict { if bmax > 0u64 { bmax - 1u64 } else { 0u64 } } else { bmax }
+                if lim < best { best = lim }
+            }
+        }
+    }
+    best
+}
+
+/// Checks if a `LoadPlace(slot)` at `(block, inst_j)` inside `lb.body` is guaranteed to execute
+/// before any write to `lb.slot` on the current iteration of `lb`.
+priv fn wr_load_before_body_write(
+    f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, lb: WrLoopBound, block: u64, inst_j: u64,
+) -> bool {
+    if block == lb.header || !lb.body.get(block) { return false }
+    let b0 = start.get(block)
+    for j in 0u64..inst_j {
+        if ops[b0 + j] is BirOp.StorePlace { place, .. } && place.root == lb.slot { return false }
+    }
+    let nb = f.blocks.len()
+    for b in 0u64..nb {
+        if b == block || b == lb.header || !lb.body.get(b) { continue }
+        let o0 = start.get(b)
+        let on = f.blocks[b].insts.len()
+        let writes_here = for j in 0u64..on {
+            if ops[o0 + j] is BirOp.StorePlace { place, .. } && place.root == lb.slot { break true }
+        } else { false }
+        if writes_here {
+            if !(f.blocks[b].term is BirTerminator.Jump { target } && target.to_u64() == lb.header) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Whether `StorePlace(slot, src)` at `(block, store_j)` is a monotone non-increasing self-update
+/// of `slot` within the same block (e.g., `i -= k`, `i >>= k`, `i /= k`, `i &= m`, or `i = i`):
+/// such a write can never exceed the value already stored in `slot`.
+priv fn wr_is_nonincreasing_self_store(
+    ops: Vec<BirOp>, start: buf<u64>, block: u64, store_j: u64, slot: u32, src: u32,
+) -> bool {
+    let b0 = start.get(block)
+    let cur = src
+    // Follow up to 2 hops (`Binary` / `Copy`) back to `LoadPlace(slot)` with no intervening write.
+    let k = store_j
+    let hops: u32 = 0u32
+    while k > 0u64 && hops < 4u32 {
+        k -= 1u64
+        let op = ops[b0 + k]
+        if op is BirOp.StorePlace { place, .. } && place.root == slot { return false }
+        match op {
+            BirOp.LoadPlace { dst, place } if dst == cur && place.projections.len() == 0u64 && place.root == slot => return true
+            BirOp.Copy { dst, src: s } | BirOp.RtBindBorrow { dst, src: s, .. } if dst == cur => {
+                cur = s
+                hops += 1u32
+            }
+            BirOp.Binary { dst, op: bin, lhs, .. } if dst == cur => match bin {
+                BirBinOp.IntSubChecked | BirBinOp.IntSubNoWrap
+                | BirBinOp.IntDivChecked | BirBinOp.IntDivNonZero
+                | BirBinOp.ShrWrap | BirBinOp.ShrChecked | BirBinOp.ShrInRange
+                | BirBinOp.BitAnd => {
+                    cur = lhs
+                    hops += 1u32
+                }
+                _ => return false
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Compute proven 32-bit value ranges for `u64` registers and plain local slots on ESP-IDF targets.
+/// Pure top-down monotonic convergence from `WORD32_UNKNOWN` ensures every intermediate and final
+/// bound is sound.
+pub fn plan_word_range(
+    f: BirFunction, m: BirModule, mut memo: EmitMemo, abi: FnAbi, ops: Vec<BirOp>,
+    blocks: Vec<DebugBlock>, homes: FrameHomes, target: LlvmTarget, allow_slots: bool,
+) -> WordRangePlan {
+    match target {
+        LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 | LlvmTarget.XtensaEsp32S3 => ()
+        _ => return word_range_empty()
+    }
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    if nr == 0u64 { return word_range_empty() }
+
+    // Count definitions per register so unverified multi-def registers are never narrowed.
+    let def_cnt = std.buf.filled<u8>(nr, 0u8)
+    for op in ops {
+        let (d0, d1) = op_defs(op)
+        if d0 is Option.Some(r) && r.to_u64() < nr {
+            let cur = def_cnt.get(r.to_u64())
+            if cur < 2u8 { def_cnt.set(r.to_u64(), cur + 1u8) }
+        }
+        if d1 is Option.Some(r) && r.to_u64() < nr {
+            let cur = def_cnt.get(r.to_u64())
+            if cur < 2u8 { def_cnt.set(r.to_u64(), cur + 1u8) }
+        }
+    }
+    let reg_single_def = std.buf.filled<bool>(nr, false)
+    for r in 0u64..nr {
+        if def_cnt.get(r) == 1u8 { reg_single_def.set(r, true) }
+    }
+
+    let plain = plain_scalar_slots(f, ops)
+    let slot_elig = std.buf.filled<bool>(ns, false)
+    let slot_has_write = std.buf.filled<bool>(ns, false)
+    for op in ops {
+        if op is BirOp.StorePlace { place, .. } && place.projections.len() == 0u64 {
+            let su = place.root.to_u64()
+            if su < ns { slot_has_write.set(su, true) }
+        }
+    }
+    if allow_slots {
+        for i in 0u64..ns {
+            let s = f.slots[i]
+            let su = s.id.to_u64()
+            if su >= ns || su >= homes.slots.len() || su >= plain.len() { continue }
+            let is_local = s.kind is BirSlotKind.Local || s.kind is BirSlotKind.Temp
+            if is_local && !s.guarded && (homes.slots[su] is SlotHome.Own)
+                && wr_is_u64_ty(m, s.ty) && plain.get(su) && slot_has_write.get(su)
+            {
+                slot_elig.set(su, true)
+            }
+        }
+    }
+    let start = block_starts(f)
+    let nb = f.blocks.len()
+    // Verify ownership-row consistency on eligible slots and reject slots whose loads are elided.
+    for b in 0u64..nb {
+        let b0 = start.get(b)
+        for j in 0u64..f.blocks[b].insts.len() {
+            let inst = f.blocks[b].insts[j]
+            let op = ops[b0 + j]
+            if op is BirOp.LoadPlace { dst, place } && place.projections.len() == 0u64 {
+                let du = dst.to_u64()
+                let su = place.root.to_u64()
+                if su < ns && slot_elig.get(su) && du < homes.regs.len() {
+                    if homes.regs[du] is RegHome.BorrowedPtr | RegHome.DestPlace | RegHome.Dead {
+                        slot_elig.set(su, false)
+                    }
+                }
+            }
+            if inst.ownership is Option.Some(own) {
+                match own {
+                    OwnershipOp.Fill { access: BirMem.Root { at }, src }
+                    | OwnershipOp.Replace { access: BirMem.Root { at }, src } => {
+                        let su = at.root.to_u64()
+                        if su < ns && slot_elig.get(su) {
+                            let ok = at.projections.len() == 0u64
+                                && op is BirOp.StorePlace { place, src: osrc }
+                                && place.root == at.root && place.projections.len() == 0u64
+                                && osrc == operand_reg(src)
+                            if !ok { slot_elig.set(su, false) }
+                        }
+                    }
+                    OwnershipOp.Read { dst, access: BirMem.Root { at }, .. }
+                    | OwnershipOp.Copy { dst, access: BirMem.Root { at } } => {
+                        let su = at.root.to_u64()
+                        if su < ns && slot_elig.get(su) {
+                            let ok = at.projections.len() == 0u64
+                                && op is BirOp.LoadPlace { dst: odst, place }
+                                && place.root == at.root && place.projections.len() == 0u64
+                                && odst == dst
+                            if !ok { slot_elig.set(su, false) }
+                        }
+                    }
+                    OwnershipOp.CopyReg { dst, src } => {
+                        let du = dst.to_u64()
+                        if du < nr {
+                            let ok = op is BirOp.Copy { dst: odst, src: osrc } && odst == dst && osrc == operand_reg(src)
+                            if !ok { reg_single_def.set(du, false) }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+
+    let max_reg = std.buf.filled<u64>(nr, WORD32_UNKNOWN)
+    let const_reg = std.buf.filled<u64>(nr, WORD32_UNKNOWN)
+    let is_const_reg = std.buf.filled<bool>(nr, false)
+    let add_u32 = std.buf.filled<bool>(nr, false)
+    let mul_u32 = std.buf.filled<bool>(nr, false)
+    let shl_u32 = std.buf.filled<bool>(nr, false)
+
+    // Precompute parameter slice element sizes for `SsaSlice` length assumptions.
+    let ssa_slice_max = std.buf.filled<u64>(ns, WORD32_UNKNOWN)
+    let pi: u64 = 0u64
+    for i in 0u64..ns {
+        let s = f.slots[i]
+        let own = s.kind is BirSlotKind.ParamValue || s.kind is BirSlotKind.ParamSink
+        let by_ref = s.kind is BirSlotKind.ParamBorrow || s.kind is BirSlotKind.ParamInout
+        if own || by_ref {
+            if pi < abi.params.len() {
+                let lim = wr_container_len_max(m, mut memo.abi, s.ty)
+                if lim <= WORD32_MAX { ssa_slice_max.set(s.id.to_u64(), lim) }
+            }
+            pi += 1u64
+        }
+    }
+
+    let can_static_const = m.consts.len() > 0u64
+        && !(memo.mode is LlvmEmitMode.Unit && memo.syms.const_literals.len() == 0u64)
+
+    // Seed direct register upper bounds from ops that do not depend on slots.
+    for b in 0u64..nb {
+        let b0 = start.get(b)
+        for j in 0u64..f.blocks[b].insts.len() {
+            let op = ops[b0 + j]
+            match op {
+                BirOp.Const { dst, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits } } => {
+                    let du = dst.to_u64()
+                    if du < nr && reg_single_def.get(du) {
+                        const_reg.set(du, bits)
+                        is_const_reg.set(du, true)
+                        if bits <= WORD32_MAX { max_reg.set(du, bits) }
+                    }
+                }
+                BirOp.LoadConstDef { dst, def_hash } if can_static_const => {
+                    let du = dst.to_u64()
+                    if du < nr && reg_single_def.get(du) && wr_is_u64_ty(m, f.reg_types[du]) {
+                        if memo_static_const_literal(m, memo, f.reg_types[du], def_hash) is Option.Some(BirLiteral.Scalar { scalar: BirScalar.U64, bits }) {
+                            const_reg.set(du, bits)
+                            is_const_reg.set(du, true)
+                            if bits <= WORD32_MAX { max_reg.set(du, bits) }
+                        }
+                    }
+                }
+                BirOp.Cast { dst, src_ty, dst_ty, kind: BirCastKind.IntExtendUnsigned, .. } => {
+                    let du = dst.to_u64()
+                    if du < nr && reg_single_def.get(du) && wr_is_u64_ty(m, dst_ty) && src_ty.to_u64() < m.types.len() {
+                        let lim: u64 = match m.types[src_ty.to_u64()] {
+                            BirTypeNode.Bool => 1u64
+                            BirTypeNode.Scalar { scalar: BirScalar.U8 } => 255u64
+                            BirTypeNode.Scalar { scalar: BirScalar.U16 } => 65535u64
+                            BirTypeNode.Scalar { scalar: BirScalar.U32 } => WORD32_MAX
+                            _ => WORD32_UNKNOWN
+                        }
+                        if lim <= WORD32_MAX { max_reg.set(du, lim) }
+                    }
+                }
+                BirOp.SliceLen { dst, place } => {
+                    let du = dst.to_u64()
+                    if du < nr && reg_single_def.get(du) && wr_is_u64_ty(m, f.reg_types[du]) {
+                        let lim = if place_is_whole_or_deref(place) && place.root.to_u64() < ns && ssa_slice_max.get(place.root.to_u64()) <= WORD32_MAX {
+                            ssa_slice_max.get(place.root.to_u64())
+                        } else {
+                            wr_container_len_max(m, mut memo.abi, wr_place_ty(f, place))
+                        }
+                        if lim <= WORD32_MAX { max_reg.set(du, lim) }
+                    }
+                }
+                BirOp.BufLen { dst, source } => {
+                    let du = dst.to_u64()
+                    if du < nr && reg_single_def.get(du) && wr_is_u64_ty(m, f.reg_types[du]) {
+                        match source {
+                            BirBufRead.Place { place } => {
+                                let lim = wr_container_len_max(m, mut memo.abi, wr_place_ty(f, place))
+                                if lim <= WORD32_MAX { max_reg.set(du, lim) }
+                            }
+                            BirBufRead.Const { def, fields } => {
+                                let l = try { memo_const_buf_len(m, memo, def, fields)? } catch { BodyGap { .. } => WORD32_UNKNOWN }
+                                if l <= WORD32_MAX { max_reg.set(du, l) }
+                            }
+                        }
+                    }
+                }
+                BirOp.StrLen { dst, .. } => {
+                    let du = dst.to_u64()
+                    if du < nr && reg_single_def.get(du) && wr_is_u64_ty(m, f.reg_types[du]) { max_reg.set(du, WORD32_MAX) }
+                }
+                BirOp.Unary { dst, ty, op: BirUnaryOp.LeadingZeros | BirUnaryOp.TrailingZeros | BirUnaryOp.PopCount, .. } => {
+                    let du = dst.to_u64()
+                    if du < nr && reg_single_def.get(du) && wr_is_u64_ty(m, ty) { max_reg.set(du, 64u64) }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    let loop_bounds = wr_collect_loop_bounds(f, m, ops, start, blocks, slot_elig, reg_single_def)
+
+    // Top-down monotonic slot bounds: start every slot at `WORD32_UNKNOWN` (sound TOP) and only
+    // ever tighten when every non-self store into the slot is proven `<= WORD32_MAX`.
+    let slot_max = std.buf.filled<u64>(ns, WORD32_UNKNOWN)
+
+    for _iter in 0u64..WORD32_MAX_ITERS {
+        let changed = false
+
+        // 1. Monotonically tighten register upper bounds from pure ops, slot bounds, and loop guards.
+        for b in 0u64..nb {
+            let b0 = start.get(b)
+            for j in 0u64..f.blocks[b].insts.len() {
+                let op = ops[b0 + j]
+                match op {
+                    BirOp.LoadPlace { dst, place } if place.projections.len() == 0u64 => {
+                        let du = dst.to_u64()
+                        let su = place.root.to_u64()
+                        if du < nr && su < ns && reg_single_def.get(du) && wr_is_u64_ty(m, f.reg_types[du]) {
+                            let cand = slot_max.get(su)
+                            for lb in loop_bounds {
+                                if lb.slot == place.root && wr_load_before_body_write(f, ops, start, lb, b, j) {
+                                    let bmax = max_reg.get(lb.bound_reg.to_u64())
+                                    if bmax <= WORD32_MAX {
+                                        let lim = if lb.strict { if bmax > 0u64 { bmax - 1u64 } else { 0u64 } } else { bmax }
+                                        if lim < cand { cand = lim }
+                                    }
+                                }
+                            }
+                            if cand <= WORD32_MAX && cand < max_reg.get(du) {
+                                max_reg.set(du, cand)
+                                changed = true
+                            }
+                        }
+                    }
+                    BirOp.Copy { dst, src } | BirOp.RtBindBorrow { dst, src, .. } => {
+                        let du = dst.to_u64()
+                        let su = src.to_u64()
+                        if du < nr && su < nr && reg_single_def.get(du) && wr_is_u64_ty(m, f.reg_types[du]) {
+                            let sm = wr_body_reg_bound(loop_bounds, b, src, max_reg.get(su), max_reg)
+                            if sm <= WORD32_MAX && sm < max_reg.get(du) {
+                                max_reg.set(du, sm)
+                                changed = true
+                            }
+                        }
+                    }
+                    BirOp.Binary { dst, operand_ty, op: bin, lhs, rhs } if wr_is_u64_ty(m, operand_ty) => {
+                        let du = dst.to_u64()
+                        let lu = lhs.to_u64()
+                        let ru = rhs.to_u64()
+                        if du >= nr || lu >= nr || ru >= nr || !reg_single_def.get(du) || !wr_is_u64_ty(m, f.reg_types[du]) { continue }
+                        let lm = wr_body_reg_bound(loop_bounds, b, lhs, max_reg.get(lu), max_reg)
+                        let rm = wr_body_reg_bound(loop_bounds, b, rhs, max_reg.get(ru), max_reg)
+                        let cand = WORD32_UNKNOWN
+                        match bin {
+                            BirBinOp.BitAnd => {
+                                let m2 = wr_min_u64(lm, rm)
+                                if m2 <= WORD32_MAX { cand = m2 }
+                            }
+                            BirBinOp.BitOr | BirBinOp.BitXor => {
+                                if lm <= WORD32_MAX && rm <= WORD32_MAX { cand = WORD32_MAX }
+                            }
+                            BirBinOp.ShrWrap | BirBinOp.ShrChecked | BirBinOp.ShrInRange => {
+                                if is_const_reg.get(ru) {
+                                    let sh = const_reg.get(ru)
+                                    if sh < 64u64 {
+                                        let shifted = if lm == WORD32_UNKNOWN {
+                                            if sh >= 32u64 { WORD32_UNKNOWN >> sh } else { WORD32_UNKNOWN }
+                                        } else { lm >> sh }
+                                        if shifted <= WORD32_MAX { cand = shifted }
+                                    }
+                                } else if lm <= WORD32_MAX {
+                                    cand = lm
+                                }
+                            }
+                            BirBinOp.ShlWrap | BirBinOp.ShlChecked | BirBinOp.ShlInRange => {
+                                if is_const_reg.get(ru) && lm <= WORD32_MAX {
+                                    let sh = const_reg.get(ru)
+                                    if sh < 32u64 && lm <= (WORD32_MAX >> sh) {
+                                        cand = lm << sh
+                                        shl_u32.set(du, true)
+                                    }
+                                }
+                            }
+                            BirBinOp.IntSubChecked | BirBinOp.IntSubNoWrap => {
+                                if lm <= WORD32_MAX {
+                                    if is_const_reg.get(ru) {
+                                        let k = const_reg.get(ru)
+                                        cand = if lm >= k { lm - k } else { 0u64 }
+                                    } else {
+                                        cand = lm
+                                    }
+                                }
+                            }
+                            BirBinOp.IntDivChecked | BirBinOp.IntDivNonZero => {
+                                if lm <= WORD32_MAX {
+                                    if is_const_reg.get(ru) && const_reg.get(ru) > 0u64 {
+                                        cand = lm / const_reg.get(ru)
+                                    } else {
+                                        cand = lm
+                                    }
+                                }
+                            }
+                            BirBinOp.IntRemChecked | BirBinOp.IntRemNonZero => {
+                                let by_r = if rm <= WORD32_MAX && rm > 0u64 { rm - 1u64 } else { WORD32_UNKNOWN }
+                                let m2 = wr_min_u64(lm, by_r)
+                                if m2 <= WORD32_MAX { cand = m2 }
+                            }
+                            BirBinOp.IntAddChecked | BirBinOp.IntAddNoWrap | BirBinOp.IntAddWrap => {
+                                if lm <= WORD32_MAX && rm <= WORD32_MAX && lm <= WORD32_MAX - rm {
+                                    cand = lm + rm
+                                    add_u32.set(du, true)
+                                }
+                            }
+                            BirBinOp.IntMulChecked | BirBinOp.IntMulNoWrap | BirBinOp.IntMulWrap => {
+                                if lm <= WORD32_MAX && rm <= WORD32_MAX && (rm == 0u64 || lm <= WORD32_MAX / rm) {
+                                    cand = lm * rm
+                                    mul_u32.set(du, true)
+                                }
+                            }
+                            _ => ()
+                        }
+                        if cand <= WORD32_MAX && cand < max_reg.get(du) {
+                            max_reg.set(du, cand)
+                            changed = true
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+
+        // 2. Monotonically tighten eligible slot upper bounds from all whole-slot stores.
+        // Monotone non-increasing self-updates (`s = s - k`, `s >>= k`, `s /= k`, `s &= m`)
+        // cannot increase the slot's upper bound when at least one non-self store exists.
+        let cand_slot = std.buf.filled<u64>(ns, 0u64)
+        let slot_bad = std.buf.filled<bool>(ns, false)
+        let slot_non_self = std.buf.filled<bool>(ns, false)
+        for b in 0u64..nb {
+            let b0 = start.get(b)
+            for j in 0u64..f.blocks[b].insts.len() {
+                if ops[b0 + j] is BirOp.StorePlace { place, src } && place.projections.len() == 0u64 {
+                    let su = place.root.to_u64()
+                    if su >= ns || !slot_elig.get(su) || slot_bad.get(su) { continue }
+                    let sm = if src.to_u64() < nr { max_reg.get(src.to_u64()) } else { WORD32_UNKNOWN }
+                    if sm <= WORD32_MAX {
+                        slot_non_self.set(su, true)
+                        cand_slot.set(su, wr_max_u64(cand_slot.get(su), sm))
+                    } else if wr_is_nonincreasing_self_store(ops, start, b, j, place.root, src) {
+                        ()
+                    } else {
+                        slot_bad.set(su, true)
+                    }
+                }
+            }
+        }
+        for s in 0u64..ns {
+            if slot_elig.get(s) && !slot_bad.get(s) && slot_non_self.get(s) {
+                let cs = cand_slot.get(s)
+                if cs <= WORD32_MAX && cs < slot_max.get(s) {
+                    slot_max.set(s, cs)
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+
+    // Materialize final sound flags.
+    let slot_u32 = std.buf.filled<bool>(ns, false)
+    let any_hit = false
+    for s in 0u64..ns {
+        if slot_elig.get(s) && slot_max.get(s) <= WORD32_MAX {
+            slot_u32.set(s, true)
+            any_hit = true
+        }
+    }
+    let reg_u32 = std.buf.filled<bool>(nr, false)
+    for r in 0u64..nr {
+        if reg_single_def.get(r) && max_reg.get(r) <= WORD32_MAX && wr_is_u64_ty(m, f.reg_types[r]) {
+            reg_u32.set(r, true)
+            any_hit = true
+        }
+    }
+    // Verify `add_u32`/`mul_u32`/`shl_u32`, `Copy`/`RtBindBorrow`, `StorePlace`, and `LoadPlace`
+    // invariants so no narrowed op ever references a register without a `.w` shadow.
+    for _ in 0u64..4u64 {
+        let again = false
+        for op in ops {
+            match op {
+                BirOp.Copy { dst, src } | BirOp.RtBindBorrow { dst, src, .. } => {
+                    if dst.to_u64() < nr && reg_u32.get(dst.to_u64()) && !reg_u32.get(src.to_u64()) {
+                        reg_u32.set(dst.to_u64(), false)
+                        again = true
+                    }
+                }
+                BirOp.Binary { dst, lhs, rhs, .. } => {
+                    let du = dst.to_u64()
+                    if du < nr && (add_u32.get(du) || mul_u32.get(du) || shl_u32.get(du)) {
+                        if !reg_u32.get(lhs.to_u64()) || !reg_u32.get(rhs.to_u64()) {
+                            add_u32.set(du, false)
+                            mul_u32.set(du, false)
+                            shl_u32.set(du, false)
+                            again = true
+                        }
+                    }
+                }
+                BirOp.StorePlace { place, src } if place.projections.len() == 0u64 => {
+                    let su = place.root.to_u64()
+                    if su < ns && slot_u32.get(su) && (src.to_u64() >= nr || !reg_u32.get(src.to_u64())) {
+                        slot_u32.set(su, false)
+                        again = true
+                    }
+                }
+                BirOp.LoadPlace { dst, place } => {
+                    let du = dst.to_u64()
+                    if du < nr && reg_u32.get(du) {
+                        let ok = place.projections.len() == 0u64 && place.root.to_u64() < ns && slot_u32.get(place.root.to_u64())
+                        if !ok {
+                            reg_u32.set(du, false)
+                            again = true
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        if !again { break }
+    }
+    WordRangePlan { active: any_hit, reg_u32, slot_u32, add_u32, mul_u32, shl_u32 }
+}

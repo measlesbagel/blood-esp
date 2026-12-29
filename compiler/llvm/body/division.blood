@@ -247,7 +247,7 @@ priv fn dominates_latches(f: BirFunction, b: u64, latches: Vec<u32>, mut cache: 
 /// A DFS back edge alone is insufficient: require a natural loop and
 /// dominance of EVERY latch, including `continue` paths. Group all latches
 /// before computing writes. Only the innermost enclosing loop prices a site.
-pub fn loop_divisions(f: BirFunction, m: BirModule, ops: Vec<BirOp>, blocks: Vec<DebugBlock>) -> Vec<DivisionSite> {
+pub fn loop_divisions(f: BirFunction, m: BirModule, ops: Vec<BirOp>, blocks: Vec<DebugBlock>, ptr_width: PtrWidth = PtrWidth.B64) -> Vec<DivisionSite> {
     let sites: Vec<DivisionSite> = []
     let candidates: Vec<DivCandidate> = []
     let flat: u64 = 0
@@ -256,7 +256,8 @@ pub fn loop_divisions(f: BirFunction, m: BirModule, ops: Vec<BirOp>, blocks: Vec
             let op = ops[flat + j]
             if op is .Binary { dst, operand_ty, op: bin, rhs, .. }
                 && (bin is .IntDivChecked | .IntDivNonZero | .IntRemChecked | .IntRemNonZero)
-                && m.types[operand_ty.to_u64()] is .Scalar { scalar } && (scalar is .U32 | .U64) {
+                && m.types[operand_ty.to_u64()] is .Scalar { scalar }
+                && (scalar is .U32 || (scalar is .U64 && ptr_width is PtrWidth.B64)) {
                 candidates.push(DivCandidate { block: b, dst, rhs })
             }
         }

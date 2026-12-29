@@ -49,6 +49,9 @@ pub fn slice_len_assumes(mut out: str, mut fe: FnEmitter, abi: FnAbi, ptr: PtrWi
                 let slen = ir_id("%slen_", i)
                 inst_ir3(mut out, fe, "  ~0 = icmp ule i64 ~1, ~2", slen, len_name, ir_id("", max))
                 inst_ir1(mut out, fe, "  call void @llvm.assume(i1 ~0)", slen)
+                if loads_32_bit_lens(fe) && elem_size > 0u64 {
+                    inst_ir1(mut out, fe, "  ~0.w = trunc i64 ~0 to i32", len_name)
+                }
             }
             ParamAbi.Scalar { .. } | ParamAbi.Coerced | ParamAbi.AggregateByMovePtr { .. } | ParamAbi.RefPtr { .. } => ()
         }
@@ -209,7 +212,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         source: run.source.clone(), signal_safe: f.signal_safe,
         clmul_override: run.clmul_override, clmul_twin_callees: run.clmul_twin_callees.clone(),
     }
-    if !target_is_wasm(c.target) { fe.divisions = loop_divisions(f, m, ops, blocks) }
+    if !target_is_wasm(c.target) { fe.divisions = loop_divisions(f, m, ops, blocks, e.memo.abi.ptr) }
     run.state = fe
     let homes = home_function(m, mut e.memo, c, ops)
     if has_cont_req {
@@ -221,6 +224,8 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         }
         homes.lifetimes = []
         homes.buf_pushes = []
+    } else {
+        run.state.word_range = plan_word_range(f, m, mut e.memo, c.abi, ops, blocks, homes, c.target, !e.md.debug)
     }
     let slots = fn_allocas(mut e.out, run.state, m, mut e.memo, f, c.abi, ops, homes)?
     run.state.frame = value_frame(f, slots, ops, c.strings)
@@ -348,7 +353,11 @@ priv fn push_lifetimes(mut out: str, fe: FnEmitter, marks: Vec<LifetimeMark>, mu
         let mark = marks[cursor]
         let pfx = if edge is .Start { "  call void @llvm.lifetime.start.p0(i64 " } else { "  call void @llvm.lifetime.end.p0(i64 " }
         match mark.target {
-            .Slot { id } => { let ptr = slot_ptr(fe, id)?; out.push(pfx); out.push_u64(mark.bytes); out.push(", ptr "); out.push(ptr) }
+            .Slot { id } => {
+                let ptr = slot_ptr(fe, id)?
+                let bytes = if word_range_slot_u32(fe.word_range, id) { 4u64 } else { mark.bytes }
+                out.push(pfx); out.push_u64(bytes); out.push(", ptr "); out.push(ptr)
+            }
             .Reg { id } => { out.push(pfx); out.push_u64(mark.bytes); out.push(", ptr %areg_"); out.push_u64(id.to_u64()) }
         }
         out.push(")"); push_inst_end(mut out, fe)
@@ -805,9 +814,13 @@ pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails {
         BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddChecked, lhs, rhs } if is_nowrap_add(run.flow.nowrap_adds, dst) =>
             push_scalar_op(mut e, mut run.state, run.ctx, m, BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddNoWrap, lhs, rhs })?
         BirOp.Binary { dst, operand_ty, op: BirBinOp.IntMulHigh | BirBinOp.IntMulWrap, lhs, rhs } if run.flow.wide_muls.len() > 0 => {
-            if wide_mul_role(run.flow.wide_muls, at) is .Some(role) {
+            if wide_mul_role(run.flow.wide_muls, at) is .Some(role) && !word_range_mul_u32(run.state.word_range, dst) {
                 let sc = body_scalar(m, operand_ty)
-                emit_wide_mul(mut e.out, run.state, llvm_scalar(sc), bit_width(sc), reg_ssa(run.state, lhs), reg_ssa(run.state, rhs), reg_ssa(run.state, dst), role)
+                let d = reg_ssa(run.state, dst)
+                emit_wide_mul(mut e.out, run.state, llvm_scalar(sc), bit_width(sc), reg_ssa(run.state, lhs), reg_ssa(run.state, rhs), d, role)
+                if word_range_reg_u32(run.state.word_range, dst) {
+                    inst_ir1(mut e.out, run.state, "  ~0.w = trunc i64 ~0 to i32", d)
+                }
             } else {
                 push_core_op(mut e, mut run.state, run.ctx, run.scan, m, run.ops[at])?
             }

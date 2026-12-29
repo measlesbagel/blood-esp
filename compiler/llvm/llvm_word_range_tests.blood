@@ -1,0 +1,276 @@
+/// Unit and IR-soundness tests for ESP-IDF 32-bit `word_range` value narrowing
+/// (`compiler/llvm/metadata/word_range.blood`) and 32-bit `loop_divisions` gating.
+namespace compiler;
+
+priv fn wr_fn_blocks(def: u32, params: Vec<BirParam>, slots: Vec<BirSlot>, ret: u32, reg_types: Vec<u32>, blocks: Vec<BirBlock>) -> BirFunction {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let bowns: Vec<BlockOwnership> = Vec.new()
+    for b in blocks {
+        let iowns: Vec<InstOwnership> = Vec.new()
+        for _i in 0..b.insts.len() {
+            iowns.push(InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] })
+        }
+        bowns.push(BlockOwnership { dead_on_entry: [], entry: [], insts: iowns })
+    }
+    BirFunction {
+        def, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: params.clone(), return_type: ret, slots: slots.clone(), reg_types: reg_types.clone(),
+        blocks: blocks.clone(), uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        export_name: Option<str>.None,
+        counted: Option.Some { value: FnOwnership {
+            regs: [no_rc for _i in 0..reg_types.len()],
+            slots: [no_rc for _i in 0..slots.len()],
+            blocks: bowns,
+        } },
+    }
+}
+
+priv fn wr_emit(w: BirWire, def: u32) -> str fails { Malformed, BodyGap } {
+    let inp = fixture_unit_input(w, def, StepCount.Off, false)?
+    emit_fn_unit(inp)?
+}
+
+priv fn wr_probe_module(target: str) -> BirWire {
+    let m = empty_module()
+    m.refs = [
+        tcallee(0x4d00u64), tcallee(0x4d01u64), tcallee(0x4d02u64), tcallee(0x4d03u64),
+        tcallee(0x4d04u64), tcallee(0x4d05u64), tcallee(0x4d06u64), tcallee(0x4d07u64),
+    ]
+    // 0: (), 1: u64, 2: u32, 3: u16, 4: u8, 5: bool, 6: [u8]
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        ty_scalar(BirScalar.U32),
+        ty_scalar(BirScalar.U16),
+        ty_scalar(BirScalar.U8),
+        BirTypeNode.Bool,
+        ty_slice(4),
+    ]
+
+    // def 0: counted loop over SsaSlice [u8] summing bytes (index, add, compare, bounds check, GEP all i32)
+    // slots: 0=s ([u8]), 1=i (u64), 2=n (u64), 3=acc (u32)
+    let f0 = wr_fn_blocks(0, [
+        BirParam { name: "s", slot: 0, ty: 6, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "s", ty: 6, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 1, name: "i", ty: 1, kind: BirSlotKind.Local },
+        BirSlot { id: 2, name: "n", ty: 1, kind: BirSlotKind.Local },
+        BirSlot { id: 3, name: "acc", ty: 2, kind: BirSlotKind.Local },
+    ], 2, [1, 1, 2, 1, 1, 5, 4, 2, 2, 2, 1, 1, 2], [
+        BirBlock { id: 0, label: "entry", insts: [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 0 }),
+            ir_probe_inst(BirOp.SliceLen { dst: 1, place: BirPlace { root: 0, projections: [] } }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 1 }),
+            ir_probe_const(2, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 0 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 3, projections: [] }, src: 2 }),
+        ], term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 1, label: "head", insts: [
+            ir_probe_copy_load(3, BirPlace { root: 1, projections: [] }),
+            ir_probe_copy_load(4, BirPlace { root: 2, projections: [] }),
+            ir_probe_inst(BirOp.Binary { dst: 5, operand_ty: 1, op: BirBinOp.Lt, lhs: 3, rhs: 4 }),
+        ], term: BirTerminator.Branch { cond: 5, then_bb: 2, else_bb: 3, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2, label: "body", insts: [
+            ir_probe_copy_load(6, BirPlace { root: 0, projections: [BirProj.Index { index: 3, elem_ty: 4, bounds: Bounds.Checked }] }),
+            ir_probe_inst(BirOp.Cast { dst: 7, src_ty: 4, dst_ty: 2, kind: BirCastKind.IntExtendUnsigned, src: 6 }),
+            ir_probe_copy_load(8, BirPlace { root: 3, projections: [] }),
+            ir_probe_inst(BirOp.Binary { dst: 9, operand_ty: 2, op: BirBinOp.IntAddWrap, lhs: 8, rhs: 7 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 3, projections: [] }, src: 9 }),
+            ir_probe_const(10, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 }),
+            ir_probe_inst(BirOp.Binary { dst: 11, operand_ty: 1, op: BirBinOp.IntAddChecked, lhs: 3, rhs: 10 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 11 }),
+        ], term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 3, label: "exit", insts: [
+            ir_probe_copy_load(12, BirPlace { root: 3, projections: [] }),
+        ], term: BirTerminator.Return { value: 12, origin: Option.None }, loop_origin: Option.None },
+    ])
+    m.functions.push(BirFunctionEntry { def: 0, function: f0 })
+
+    // def 1: proven-32-bit u64 div/rem/mul/shl (u16 -> u64 -> * 3 -> / 10 -> << 2)
+    let f1 = ir_probe_fn(1, [
+        BirParam { name: "x", slot: 0, ty: 3, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "x", ty: 3, kind: BirSlotKind.ParamValue },
+    ], 1, [3, 1, 1, 1, 1, 1, 1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_inst(BirOp.Cast { dst: 1, src_ty: 3, dst_ty: 1, kind: BirCastKind.IntExtendUnsigned, src: 0 }),
+        ir_probe_const(2, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 3 }),
+        ir_probe_inst(BirOp.Binary { dst: 3, operand_ty: 1, op: BirBinOp.IntMulChecked, lhs: 1, rhs: 2 }),
+        ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 10 }),
+        ir_probe_inst(BirOp.Binary { dst: 5, operand_ty: 1, op: BirBinOp.IntDivNonZero, lhs: 3, rhs: 4 }),
+        ir_probe_const(6, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+        ir_probe_inst(BirOp.Binary { dst: 7, operand_ty: 1, op: BirBinOp.ShlChecked, lhs: 5, rhs: 6 }),
+    ], 7)
+    m.functions.push(BirFunctionEntry { def: 1, function: f1 })
+
+    // def 2: countdown loop `rem = s.len; while rem > 0 { rem = rem - 1; }` (monotone non-increasing slot)
+    let f2 = wr_fn_blocks(2, [
+        BirParam { name: "s", slot: 0, ty: 6, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "s", ty: 6, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 1, name: "rem", ty: 1, kind: BirSlotKind.Local },
+    ], 1, [1, 1, 1, 5, 1, 1, 1, 1], [
+        BirBlock { id: 0, label: "entry", insts: [
+            ir_probe_inst(BirOp.SliceLen { dst: 0, place: BirPlace { root: 0, projections: [] } }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 0 }),
+        ], term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 1, label: "head", insts: [
+            ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+            ir_probe_const(2, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_inst(BirOp.Binary { dst: 3, operand_ty: 1, op: BirBinOp.Gt, lhs: 1, rhs: 2 }),
+        ], term: BirTerminator.Branch { cond: 3, then_bb: 2, else_bb: 3, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2, label: "body", insts: [
+            ir_probe_copy_load(4, BirPlace { root: 1, projections: [] }),
+            ir_probe_const(5, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 }),
+            ir_probe_inst(BirOp.Binary { dst: 6, operand_ty: 1, op: BirBinOp.IntSubChecked, lhs: 4, rhs: 5 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 6 }),
+        ], term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 3, label: "exit", insts: [
+            ir_probe_copy_load(7, BirPlace { root: 1, projections: [] }),
+        ], term: BirTerminator.Return { value: 7, origin: Option.None }, loop_origin: Option.None },
+    ])
+    m.functions.push(BirFunctionEntry { def: 2, function: f2 })
+
+    // def 3 (NEGATIVE): u32.to_u64() + u32.to_u64() CAN exceed u32.MAX -> MUST NOT emit add nuw i32!
+    let f3 = ir_probe_fn(3, [
+        BirParam { name: "a", slot: 0, ty: 2, convention: ParamConvention.Move },
+        BirParam { name: "b", slot: 1, ty: 2, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "a", ty: 2, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "b", ty: 2, kind: BirSlotKind.ParamValue },
+    ], 1, [2, 2, 1, 1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.Cast { dst: 2, src_ty: 2, dst_ty: 1, kind: BirCastKind.IntExtendUnsigned, src: 0 }),
+        ir_probe_inst(BirOp.Cast { dst: 3, src_ty: 2, dst_ty: 1, kind: BirCastKind.IntExtendUnsigned, src: 1 }),
+        ir_probe_inst(BirOp.Binary { dst: 4, operand_ty: 1, op: BirBinOp.IntAddChecked, lhs: 2, rhs: 3 }),
+    ], 4)
+    m.functions.push(BirFunctionEntry { def: 3, function: f3 })
+
+    // def 4 (NEGATIVE): step-2 loop `while i < s.len { i += 2; }` CAN overflow u32 (u32.MAX - 1 + 2 = 2^32)
+    let f4 = wr_fn_blocks(4, [
+        BirParam { name: "s", slot: 0, ty: 6, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "s", ty: 6, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 1, name: "i", ty: 1, kind: BirSlotKind.Local },
+        BirSlot { id: 2, name: "n", ty: 1, kind: BirSlotKind.Local },
+    ], 1, [1, 1, 1, 1, 5, 1, 1, 1], [
+        BirBlock { id: 0, label: "entry", insts: [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 0 }),
+            ir_probe_inst(BirOp.SliceLen { dst: 1, place: BirPlace { root: 0, projections: [] } }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 1 }),
+        ], term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 1, label: "head", insts: [
+            ir_probe_copy_load(2, BirPlace { root: 1, projections: [] }),
+            ir_probe_copy_load(3, BirPlace { root: 2, projections: [] }),
+            ir_probe_inst(BirOp.Binary { dst: 4, operand_ty: 1, op: BirBinOp.Lt, lhs: 2, rhs: 3 }),
+        ], term: BirTerminator.Branch { cond: 4, then_bb: 2, else_bb: 3, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2, label: "body", insts: [
+            ir_probe_const(5, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.Binary { dst: 6, operand_ty: 1, op: BirBinOp.IntAddChecked, lhs: 2, rhs: 5 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 6 }),
+        ], term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
+        BirBlock { id: 3, label: "exit", insts: [
+            ir_probe_copy_load(7, BirPlace { root: 1, projections: [] }),
+        ], term: BirTerminator.Return { value: 7, origin: Option.None }, loop_origin: Option.None },
+    ])
+    m.functions.push(BirFunctionEntry { def: 4, function: f4 })
+
+    // def 5 (NEGATIVE): dynamic shift right `(x: u32).to_u64() >> s` where s is dynamic u64 (could be 32!)
+    let f5 = ir_probe_fn(5, [
+        BirParam { name: "x", slot: 0, ty: 2, convention: ParamConvention.Move },
+        BirParam { name: "s", slot: 1, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "x", ty: 2, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "s", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 1, [2, 1, 1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_inst(BirOp.Cast { dst: 1, src_ty: 2, dst_ty: 1, kind: BirCastKind.IntExtendUnsigned, src: 0 }),
+        ir_probe_copy_load(2, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.Binary { dst: 3, operand_ty: 1, op: BirBinOp.ShrChecked, lhs: 1, rhs: 2 }),
+    ], 3)
+    m.functions.push(BirFunctionEntry { def: 5, function: f5 })
+
+    // def 6 (NEGATIVE): unbounded u64 param division MUST stay i64
+    let f6 = ir_probe_fn(6, [
+        BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 1, [1, 1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 10 }),
+        ir_probe_inst(BirOp.Binary { dst: 2, operand_ty: 1, op: BirBinOp.IntDivNonZero, lhs: 0, rhs: 1 }),
+    ], 2)
+    m.functions.push(BirFunctionEntry { def: 6, function: f6 })
+
+    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "ESP32-P4 word_range narrows counted loops, u32-bounded mul/div/shl, and countdown loops to i32" {
+    let p4 = wr_probe_module("riscv32-esp32p4-none-elf")
+
+    // def 0: counted loop over [u8] -> alloca i32, icmp ult i32, icmp uge i32, add nuw i32, zero trunc in GEP
+    let ir0 = wr_emit(p4, 0)?
+    assert ir0.contains("%slot_1 = alloca i32, align 4")
+    assert ir0.contains("%slot_2 = alloca i32, align 4")
+    assert ir0.contains("%arg_0_len.w = trunc i64 %arg_0_len to i32")
+    assert ir0.contains("icmp ult i32 %r_3.w, %r_4.w")
+    assert ir0.contains("icmp uge i32 %r_3.w, %arg_0_len.w")
+    assert ir0.contains("getelementptr i8, ptr %arg_0_ptr, i32 %r_3.w")
+    assert ir0.contains("%r_11.w = add nuw i32 %r_3.w, 1")
+    assert !ir0.contains("call { i64, i1 } @llvm.uadd.with.overflow.i64")
+    assert !ir0.contains("%gepi_s_")
+
+    // def 1: u16 -> u64 -> * 3 -> / 10 -> << 2 all stay in i32 (no umul.with.overflow.i64, no udiv i64!)
+    let ir1 = wr_emit(p4, 1)?
+    assert ir1.contains("%r_1.w = zext i16 %r_0 to i32")
+    assert ir1.contains("%r_3.w = mul nuw i32 %r_1.w, 3")
+    assert ir1.contains("%r_5.w = udiv i32 %r_3.w, 10")
+    assert ir1.contains("%r_7.w = shl nuw i32 %r_5.w, 2")
+    assert !ir1.contains("udiv i64")
+    assert !ir1.contains("call { i64, i1 } @llvm.umul.with.overflow.i64")
+
+    // def 2: countdown loop `while rem > 0 { rem -= 1; }` narrows `rem` slot to i32 + usub i32
+    let ir2 = wr_emit(p4, 2)?
+    assert ir2.contains("%slot_1 = alloca i32, align 4")
+    assert ir2.contains("icmp ugt i32 %r_1.w, 0")
+    assert ir2.contains("call { i32, i1 } @llvm.usub.with.overflow.i32")
+    assert !ir2.contains("call { i64, i1 } @llvm.usub.with.overflow.i64")
+
+    // Non-ESP targets (wasm32 & x86_64) stay completely unchanged (word_range inactive).
+    for triple in ["wasm32-unknown-unknown", "x86_64-unknown-linux-gnu"] {
+        let other = wr_probe_module(triple)
+        let oir0 = wr_emit(other, 0)?
+        assert oir0.contains("%slot_1 = alloca i64, align 8")
+        assert !oir0.contains("%slot_1 = alloca i32, align 4")
+        assert !oir0.contains("%arg_0_len.w")
+    }
+}
+
+test "ESP32-P4 word_range rejects values that can exceed u32.MAX or shift by >= 32" {
+    let p4 = wr_probe_module("riscv32-esp32p4-none-elf")
+
+    // def 3: u32.to_u64() + u32.to_u64() can be 2^33 - 2 -> MUST stay i64 checked add
+    let ir3 = wr_emit(p4, 3)?
+    assert ir3.contains("call { i64, i1 } @llvm.uadd.with.overflow.i64")
+    assert !ir3.contains("add nuw i32")
+
+    // def 4: step-2 loop up to [u8].len can reach u32.MAX + 1 -> slot `i` MUST stay i64
+    let ir4 = wr_emit(p4, 4)?
+    assert ir4.contains("%slot_1 = alloca i64, align 8")
+    assert ir4.contains("%slot_2 = alloca i32, align 4")
+    assert ir4.contains("call { i64, i1 } @llvm.uadd.with.overflow.i64")
+    assert !ir4.contains("add nuw i32")
+
+    // def 5: dynamic `>>` on u32-bounded u64 can shift by 32..63 -> MUST stay lshr i64 (NOT lshr i32 poison!)
+    let ir5 = wr_emit(p4, 5)?
+    assert ir5.contains("lshr i64")
+    assert !ir5.contains("lshr i32")
+    assert ir5.contains("%r_3.w = trunc i64 %r_3 to i32")
+
+    // def 6: unbounded u64 / 10 MUST stay udiv i64
+    let ir6 = wr_emit(p4, 6)?
+    assert ir6.contains("udiv i64")
+    assert !ir6.contains("udiv i32")
+}

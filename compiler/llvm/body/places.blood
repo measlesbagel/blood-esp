@@ -540,6 +540,17 @@ pub fn bounds_branch(mut out: str, mut fe: FnEmitter, idx: str, len: str) {
     bounds_branch_at(mut out, mut fe, n, idx, len)
 }
 
+pub fn bounds_branch_u32_at(mut out: str, mut fe: FnEmitter, n: u64, idx32: str, len32: str) {
+    emit_ir2(mut out, fe, "  %oob_~n = icmp uge i32 ~0, ~1\n  br i1 %oob_~n, label %idx_trap_~n, label %idx_ok_~n~T\nidx_trap_~:", n, idx32, len32)
+    rt_bounds_trap_idx(mut out, mut fe, "", "")
+    emit_ir0(mut out, fe, "idx_ok_~:", n)
+}
+
+pub fn bounds_branch_u32(mut out: str, mut fe: FnEmitter, idx32: str, len32: str) {
+    let n = fresh_tmp(mut fe)
+    bounds_branch_u32_at(mut out, mut fe, n, idx32, len32)
+}
+
 /// Whether a container length loaded on `PtrWidth.B32` is strictly below `2^32`.
 /// Non-ZST elements occupy at least one byte each in 32-bit linear memory; zero-sized elements
 /// keep unbounded `i64` lengths.
@@ -629,6 +640,16 @@ priv fn emit_slice_pair_load(mut out: str, fe: FnEmitter, m: BirModule, mut memo
 priv fn emit_index_gep(mut out: str, fe: FnEmitter, tag: str, n: u64, elem_llvm: str, base: str, idx: str) -> str {
     let dst = "%gep_${tag}_$n"
     emit_unsigned_gep(mut out, fe, dst, "%gepi_${tag}_$n", elem_llvm, base, idx)
+    dst
+}
+
+priv fn emit_index_gep_reg(mut out: str, fe: FnEmitter, tag: str, n: u64, elem_llvm: str, base: str, index: u32) -> str {
+    let dst = "%gep_${tag}_$n"
+    if fe.ptr_width is PtrWidth.B32 && word_range_reg_u32(fe.word_range, index) {
+        push_ir_unsigned_gep(mut out, fe, dst, elem_llvm, base, .PointerWidth(word32_ssa(fe, index)))
+    } else {
+        emit_unsigned_gep(mut out, fe, dst, "%gepi_${tag}_$n", elem_llvm, base, reg_ssa(fe, index))
+    }
     dst
 }
 
@@ -825,11 +846,17 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
                 _ => fail BodyGap { reason: "invalid slice projection" }
             }
             let idx = reg_ssa(fe, index)
-            if !(bounds is Bounds.Proved) { bounds_branch(mut out, mut fe, idx, len) }
+            if !(bounds is Bounds.Proved) {
+                if loads_32_bit_lens(fe) && word_range_reg_u32(fe.word_range, index) && b32_len_range_for(m, mut memo.abi, c.f.slots[root].ty) is B32LenRange.Under2Pow32 {
+                    bounds_branch_u32(mut out, mut fe, word32_ssa(fe, index), "${len}.w")
+                } else {
+                    bounds_branch(mut out, mut fe, idx, len)
+                }
+            }
             let n = fresh_tmp(mut fe)
             first = step
             ty = elem_ty
-            emit_index_gep(mut out, fe, "s", n, mem_ty(m, mut memo, elem_ty), base, idx)
+            emit_index_gep_reg(mut out, fe, "s", n, mem_ty(m, mut memo, elem_ty), base, index)
         }
     }
     for i in first..place.projections.len() {
@@ -902,17 +929,32 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
             }
             BirProj.Index { index, elem_ty, bounds } => {
                 let idx = reg_ssa(fe, index)
+                let idx_u32 = word_range_reg_u32(fe.word_range, index)
                 match m.types[ty.to_u64()] {
                     BirTypeNode.Array { elem: _, len } => {
-                        if !(bounds is Bounds.Proved) { bounds_branch(mut out, mut fe, idx, ir_id("", len.to_u64())) }
+                        if !(bounds is Bounds.Proved) {
+                            if loads_32_bit_lens(fe) && idx_u32 {
+                                bounds_branch_u32(mut out, mut fe, word32_ssa(fe, index), ir_id("", len.to_u64()))
+                            } else {
+                                bounds_branch(mut out, mut fe, idx, ir_id("", len.to_u64()))
+                            }
+                        }
                         if compact is .Some {
                             let words = compact_c_words(m, memo.abi, BirRepr.C { nopad: false }, elem_ty) ?? fail BodyGap { reason: "invalid C pointer array element" }
                             compact = .Some(words)
-                            emit_ir3(mut out, fe, "  %gepi_a_~n = trunc i64 ~0 to i32\n  %gep_a_~n = getelementptr [~2 x i32], ptr ~1, i32 %gepi_a_~n\n", n, idx, ptr, ir_id("", words))
+                            if idx_u32 {
+                                emit_ir3(mut out, fe, "  %gep_a_~n = getelementptr [~2 x i32], ptr ~1, i32 ~0\n", n, word32_ssa(fe, index), ptr, ir_id("", words))
+                            } else {
+                                emit_ir3(mut out, fe, "  %gepi_a_~n = trunc i64 ~0 to i32\n  %gep_a_~n = getelementptr [~2 x i32], ptr ~1, i32 %gepi_a_~n\n", n, idx, ptr, ir_id("", words))
+                            }
                         } else {
                             let idx_val: str = if fe.ptr_width is .B32 {
-                                emit_ir1(mut out, fe, "  %gepi_a_~n = trunc i64 ~0 to i32\n", n, idx)
-                                ir_id("%gepi_a_", n)
+                                if idx_u32 {
+                                    word32_ssa(fe, index)
+                                } else {
+                                    emit_ir1(mut out, fe, "  %gepi_a_~n = trunc i64 ~0 to i32\n", n, idx)
+                                    ir_id("%gepi_a_", n)
+                                }
                             } else { idx }
                             let idx_ty = ptr_idx_ty(fe.ptr_width)
                             out.push("  %gep_a_"); out.push_u64(n); out.push(" = "); out.push(unsigned_gep_op(fe.ptr_width)); push_ty_fast(mut out, m, mut memo, ty); out.push(", ptr "); out.push(ptr); out.push(", "); out.push(idx_ty); out.push(" 0, "); out.push(idx_ty); out.push(" "); out.push(idx_val); push_inst_end(mut out, fe)
@@ -922,19 +964,24 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
                     BirTypeNode.Slice { elem: _ } => {
                         if !(bounds is Bounds.Proved) {
                             emit_slice_pair_load(mut out, fe, m, mut memo.abi, "sl", "slv", n, ptr, ty)
-                            bounds_branch(mut out, mut fe, idx, ir_id("%sll_", n))
+                            if loads_32_bit_lens(fe) && idx_u32 && b32_len_range_for(m, mut memo.abi, ty) is B32LenRange.Under2Pow32 {
+                                bounds_branch_u32(mut out, mut fe, word32_ssa(fe, index), "%sll_${n}.w")
+                            } else {
+                                bounds_branch(mut out, mut fe, idx, ir_id("%sll_", n))
+                            }
                         } else { emit_ir1(mut out, fe, "  %slp_~n = load ptr, ptr ~0, align ~p\n", n, ptr) }
-                        ptr = emit_index_gep(mut out, fe, "s", n, mem_ty(m, mut memo, elem_ty), ir_id("%slp_", n), idx)
+                        ptr = emit_index_gep_reg(mut out, fe, "s", n, mem_ty(m, mut memo, elem_ty), ir_id("%slp_", n), index)
                     }
                     BirTypeNode.Buf { elem: _ } => {
                         let need_cow = mutable && !buf_is_non_static_at(fe, c, place, i)
+                        let b32_len = fe.ptr_width is PtrWidth.B32 && b32_len_range_for(m, mut memo.abi, ty) is B32LenRange.Under2Pow32
                         let (hdr, len, cap): (str, str, str) = if fe.ptr_width is PtrWidth.B32 {
                             emit_ir1(mut out, fe, "  %bf~n_h = load ptr, ptr ~0, align 4\n", n, ptr)
                             let l: str = if !(bounds is Bounds.Proved) || need_cow {
                                 let spec_gep_dst = "%bf${n}_lp"
                                 let spec_dst = "%bf${n}_l"
                                 let spec_agg_ty = handle_ty()
-                                emit_b32_len_load(mut out, fe, B32LenLoadSpec { gep_dst: spec_gep_dst, dst: spec_dst, agg_ty: spec_agg_ty, base_ptr: ptr }, b32_len_range_for(m, mut memo.abi, ty))
+                                emit_b32_len_load(mut out, fe, B32LenLoadSpec { gep_dst: spec_gep_dst, dst: spec_dst, agg_ty: spec_agg_ty, base_ptr: ptr }, if b32_len { B32LenRange.Under2Pow32 } else { B32LenRange.Unbounded })
                                 "%bf${n}_l"
                             } else { "" }
                             let cp: str = if need_cow {
@@ -945,12 +992,18 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
                         } else {
                             buf_handle_load(mut out, fe, ir_id("bf", n), ptr)
                         }
-                        if !(bounds is Bounds.Proved) { bounds_branch_at(mut out, mut fe, n, idx, len) }
+                        if !(bounds is Bounds.Proved) {
+                            if loads_32_bit_lens(fe) && idx_u32 && b32_len {
+                                bounds_branch_u32_at(mut out, mut fe, n, word32_ssa(fe, index), "${len}.w")
+                            } else {
+                                bounds_branch_at(mut out, mut fe, n, idx, len)
+                            }
+                        }
                         if need_cow {
                             let (sym, site): (str, str) = buf_cow_at(mut fe, c, m, mut memo, ty)?
                             hdr = buf_static_guard(mut out, mut fe, "bf", n, ptr, hdr, len, cap, sym, site, ir_id("bf_pre_", n), ir_id("bf_wr_", n), true)
                         }
-                        ptr = emit_index_gep(mut out, fe, "b", n, mem_ty(m, mut memo, elem_ty), hdr, idx)
+                        ptr = emit_index_gep_reg(mut out, fe, "b", n, mem_ty(m, mut memo, elem_ty), hdr, index)
                     }
                     _ => fail BodyGap { reason: "not indexable" }
                 }
@@ -1451,6 +1504,12 @@ pub fn push_place_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
     }
     if place.projections.len() == 0 && fe.frame.slots[place.root.to_u64()] is SlotStorage.SsaView { ptr, .. } { push_select(mut out, fe, reg_ssa(fe, dst), "ptr", ptr); return }
     if place.projections.len() == 0 && fe.frame.slots[place.root.to_u64()] is SlotStorage.Ptr { name } {
+        if word_range_slot_u32(fe.word_range, place.root) {
+            let d = reg_ssa(fe, dst)
+            inst_ir2(mut out, fe, "  ~0.w = load i32, ptr ~1, align 4", d, name)
+            inst_ir1(mut out, fe, "  ~0 = zext i32 ~0.w to i64", d)
+            return
+        }
         if retain { retained_load(mut out, mut fe, c, m, mut memo, dst, name)?; return }
         push_load(mut out, fe, c, m, mut memo, dst, name)?; rehome_borrowed_strs(mut out, mut fe, c, m, mut memo, dst, name)?; return
     }
