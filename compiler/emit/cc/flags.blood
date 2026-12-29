@@ -41,8 +41,9 @@ priv fn emit_cc_cpu_flag_for(target: str, cpu_override: str) -> Option<str> {
         if ov == "" { return spec.default_cpu_flag() }
         return match spec.arch() {
             .X86_64 => .Some("-march=$ov"),
-            .Aarch64 => .Some("-mcpu=$ov"),
+            .Aarch64 | .Riscv32 => .Some("-mcpu=$ov"),
             .Wasm32 => .Some("-m$ov"),
+            .Xtensa => .None,
         }
     }
     // Keep unsupported wasm spellings (e.g. wasm64) aligned with `cc_cross_arch_cpu_override_ok`.
@@ -192,7 +193,7 @@ priv fn emit_cc_cpu_flags(target: str, resolved: ResolvedCpu, mut out: Vec<str>)
                     out.push(if is_gen { "-march=x86-64" } else { "-march=$cpu" })
                 }
                 .Aarch64 => out.push(if is_none { "-mcpu=generic" } else { "-mcpu=$cpu" }),
-                .Wasm32 => return,
+                .Wasm32 | .Riscv32 | .Xtensa => return,
             }
             for feat: str in spec.features {
                 out.push("-Xclang")
@@ -240,6 +241,15 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
             if !out.contains(wf) { out.push(wf.clone()) }
         }
     }
+    if cc_parsed_target(target) is .Some(pt) {
+        let has_rv_isa = pt.arch() is compiler.TargetArch.Riscv32 && emit_flags_has_rv_isa(out)
+        for f in compiler.esp_isa_flags(pt.llvm_target()) {
+            // An explicit RV32 `BLOOD_CPU` override (`-mcpu=esp32p4` or `-march=rv32...`) replaces
+            // the conservative default `-march=` while preserving `-mabi=`.
+            if has_rv_isa && compiler.riscv_is_rv_march(f) { continue }
+            out.push(f.clone())
+        }
+    }
     for f in EMIT_CC_BASE_FLAGS {
         // Apple ld does not consume __DATA,__llvm_addrsig (only ELF ld.lld uses --icf=safe)
         // and warns on its align-1 atoms; omit -faddrsig on Mach-O targets alongside wasm.
@@ -247,6 +257,15 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
         out.push(f.clone())
     }
     out
+}
+
+/// Whether `flags` already specifies a concrete RISC-V CPU or ISA (`-mcpu=<chip>` or `-march=rv...`).
+/// Bare `-mcpu=generic-rv32` does not carry target extensions, so it keeps the target's default `-march=`.
+priv fn emit_flags_has_rv_isa(flags: Vec<str>) -> bool {
+    for f in flags {
+        if (f.starts_with("-mcpu=") && f != "-mcpu=generic-rv32") || compiler.riscv_is_rv_march(f) { return true }
+    }
+    false
 }
 
 /// `BLOOD_CPU` as given, or `""` when unset.

@@ -54,7 +54,7 @@ pub fn std.text.ascii_upper(b: u8) -> u8 {
 @overflow(wrap)
 priv fn camel_plain_end(sb: [u8], from: u64, n: u64) -> u64 {
     let i: u64 = from;
-    if n >= 32u64 {
+    if !std.os.rtos() && n >= 32u64 {
         let vu: simd<u8, 32> = std.simd.u8x32.splat(95u8);
         let va: simd<u8, 32> = std.simd.u8x32.splat(65u8);
         let vz: simd<u8, 32> = std.simd.u8x32.splat(90u8);
@@ -179,6 +179,12 @@ priv fn diff_icase_vec16(x: simd<u8, 16>, y: simd<u8, 16>) -> simd<u8, 16> {
 priv fn text_eq_icase_simd(ab: [u8], bb: [u8]) -> bool {
     let n: u64 = ab.len;
     if ab.len != n || bb.len != n { return false };
+    if std.os.rtos() {
+        for i in 0u64..n {
+            if std.text.ascii_lower(ab[i]) != std.text.ascii_lower(bb[i]) { return false }
+        };
+        return true
+    };
     if n >= 64u64 {
         let lim: u64 = n - 64u64;
         let blocks: u64 = n >> 6u64;
@@ -249,7 +255,7 @@ priv fn map_case_utf8(s: str, upper: bool, move out: buf<u8>, init_cap: u64, sta
         let b: u8 = src[at];
         if b < 128u8 {
             let rem: u64 = n - at;
-            if rem >= 16u64 && !(std.simd.u8x16.load(src, at) >= 128u8).any() {
+            if !std.os.rtos() && rem >= 16u64 && !(std.simd.u8x16.load(src, at) >= 128u8).any() {
                 if cap - w < rem { text_case_grow(mut out, w, mut cap, w + rem) };
                 let took: u64 = { let dst: [u8] = std.buf.slice_u8_mut(mut out, w, w + rem); ascii_case_into(mut dst, src[at..n], upper) };
                 w += took; at += took

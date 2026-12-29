@@ -94,7 +94,7 @@ priv fn emit_cc_in_process_with_knobs(purpose: blood.drive_core.EmitPurpose, tar
 /// (such as `"DEV_CC"` or `"TEST_CC"`).
 priv fn build_in_process_for(target: str, knob_suffix: str) -> bool needs { std.os.Libc } {
     let .Some(pt) = cc_target_resolved(target) else { return false }
-    if std.os.windows() || pt.is_coff() || pt.is_wasm() || pt.is_android() { return false }
+    if std.os.windows() || pt.is_coff() || pt.is_wasm() || pt.is_esp_idf() || pt.is_android() { return false }
     let knob = provide { std.sys.SystemEnv } { std.sys.env_knob(knob_suffix) } ?? ""
     if knob == "libllvm" { return true }
     if !std.os.linux() { return false }
@@ -131,8 +131,9 @@ priv fn release_build_in_process_with(target: str, lto: blood.drive_core.LtoMode
     // COFF targets link through lld-link and this path is unmeasured there: keep clang.
     if std.os.windows() || pt.is_coff() { return false }
     // Wasm Release is a ThinLTO link of clang bitcode and Android targets compile through the NDK
-    // clang matching its sibling ld.lld; keep clang instead of host libLLVM.
-    if pt.is_wasm() || pt.is_android() { return false }
+    // clang matching its sibling ld.lld; ESP-IDF targets need clang's `-mabi=`. Keep clang instead
+    // of host libLLVM.
+    if pt.is_wasm() || pt.is_esp_idf() || pt.is_android() { return false }
     // `BLOOD_LTO` (thin or full) emits bitcode for the LTO link; libLLVM writes objects, so keep clang.
     if !(lto is blood.drive_core.LtoMode.Off) { return false }
     // PGO instruments or reads a profile in clang's own pipeline; libLLVM runs neither, so keep clang.
@@ -278,6 +279,14 @@ priv fn emit_cc_clang_identity_for_host(cc_path: str, target: str, purpose: bloo
     let resolved = cc_resolve_cpu_override_for_host(path, norm, cc_cpu_override(), host)
     let gnu2 = cc_tls_gnu2_supported_version(version)
     let base_flags = emit_cc_flags_with_opt(cc_target_flags_for_kind_resolved(purpose, norm, resolved, cc_lto_policy_with_raw(cc_path, path, norm, purpose, kind, knobs.lto), pgo, kind, gnu2), knobs.opt)
+    // On RV32 size builds (`-Os`/`-Oz`), enable libgcc prologue/epilogue outliners unless the
+    // caller explicitly opted in or out via `BLOOD_CPU`.
+    if target_info is .Some(pt) && pt.arch() is compiler.TargetArch.Riscv32
+        && (knobs.opt is .Some(.Os) || knobs.opt is .Some(.Oz))
+        && !base_flags.contains("-msave-restore") && !base_flags.contains("-mno-save-restore")
+    {
+        base_flags.push("-msave-restore")
+    }
     let sysroot: Option<str> = if target_info is .Some(pt) && pt.is_android() {
         blood.drive_core.android_ndk_sysroot_for(path)
     } else {

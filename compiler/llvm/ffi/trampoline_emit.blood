@@ -305,7 +305,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     let embeds_eh: bool = darwin_frame_eh(target, rt_mode, apple_objc)
     let cb_uw_eh: bool = !embeds_eh && target_is_darwin(target) && apple_objc
     let unwind_eh: bool = embeds_eh || cb_uw_eh
-    let mask_node: bool = !unwind_eh && !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && !target_is_wasm(target)
+    let mask_node: bool = !unwind_eh && !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && target_has_process(target)
     let (env_ty, _, _, res_ty, res_al): (str, u64, u64, str, u64) = cb_env_layout(m, mut memo, f, abi, cb)
     let t = Tramp { allocas: "", site_fn: memo_blame_symbol(m, memo, key)?, target }
     let head: str = ""
@@ -375,7 +375,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     for b in backs { body.push(b) }
     let result = tramp_c_value(mut body, mut t, mut traps, m, mut memo, cb.ret, value_ty, value)?
     let pers: str = if embeds_eh { " personality ptr @__blood_export_personality" } else if cb_uw_eh { " personality ptr @__objc_personality_v0" } else { "" }
-    let out = "define internal $ext$rt @__blood_cb_$suffix(${c_join(params)}) ${loop_align(t.looped)}#0$pers {\nentry:\n${t.allocas}$head$body"
+    let out = "define internal $ext$rt @__blood_cb_$suffix(${c_join(params)}) ${loop_align(t.looped && !target_is_esp_idf(target))}#0$pers {\nentry:\n${t.allocas}$head$body"
     tramp_arena_restore(mut out, m, flags)
     if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_arena_out, label %cb_ret\ncb_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_ret\ncb_ret:\n") }
     push_cb_sentinel_pop(mut out, embeds_eh, mask_node, pal)
@@ -720,7 +720,8 @@ priv fn tramp_pow2_alloc_bytes(bytes: u64) -> Option<u64> {
 /// Exact LLVM `DataLayout::getTypeAllocSize` in bytes for a register-passed [[CAgg]] carrier `a.ty`.
 priv fn tramp_carrier_alloc_size(a: CAgg, ptr_sz: u64) -> u64 fails { BodyGap } {
     match a.pass {
-        CPass.Hfa | CPass.Scalar => a.size
+        CPass.Hfa => a.size
+        CPass.Scalar => if a.regs > a.size { a.regs } else { a.size }
         CPass.Word => 8u64
         CPass.Wide | CPass.Pair => 16u64
         CPass.Eightbytes => {

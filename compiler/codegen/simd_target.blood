@@ -838,6 +838,134 @@ pub fn arm_driver_feature_attrs(flags: [str]) -> str {
     out
 }
 
+/// Whether `f` is a RISC-V ISA architecture flag (`-march=rv32...` or `-march=rv64...`, ASCII
+/// case-insensitive). RISC-V `-march=` selects ISA extensions rather than an LLVM `-target-cpu`.
+pub fn riscv_is_rv_march(f: str) -> bool {
+    if !f.starts_with("-march=") || f.len() < 12u64 { return false }
+    let arch = f[7u64..f.len()]
+    let b0 = arch.byte(0u64)
+    let b1 = arch.byte(1u64)
+    let b2 = arch.byte(2u64)
+    let b3 = arch.byte(3u64)
+    let is_rv = (b0 == 114u8 || b0 == 82u8) && (b1 == 118u8 || b1 == 86u8)
+    let is_32_64 = (b2 == 51u8 && b3 == 50u8) || (b2 == 54u8 && b3 == 52u8)
+    if !is_rv || !is_32_64 { return false }
+    let i: u64 = 4u64
+    while i < arch.len() {
+        let b = arch.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Strip a trailing RISC-V ISA version suffix (`<digits>p<digits>` or `<digits>`) from an extension token.
+priv fn riscv_strip_ext_version(ext: str) -> str {
+    let n = ext.len()
+    let end = n
+    while end > 0u64 {
+        let b = ext.byte(end - 1u64)
+        if b >= 48u8 && b <= 57u8 { end -= 1u64 } else { break }
+    }
+    if end < n && end > 0u64 && ext.byte(end - 1u64) == 112u8 {
+        let p_end = end - 1u64
+        let d_end = p_end
+        while d_end > 0u64 {
+            let b = ext.byte(d_end - 1u64)
+            if b >= 48u8 && b <= 57u8 { d_end -= 1u64 } else { break }
+        }
+        if d_end < p_end { end = d_end }
+    }
+    ext[0u64..end].clone()
+}
+
+/// Convert a RISC-V `-march=rv32<exts>` / `-march=rv64<exts>` string into comma-separated LLVM
+/// `target-features` (`+m,+a,+f,+c,+zicsr,+zifencei`, etc.).
+priv fn riscv_march_feature_attrs(flag: str) -> str {
+    if !riscv_is_rv_march(flag) { return "" }
+    let rest = std.text.ascii_lower_str(flag[11u64..flag.len()].clone())
+    let parts = std.text.split(rest, "_")
+    if parts.len() == 0u64 { return "" }
+    let out: str = ""
+    let base = parts[0u64]
+    let bi: u64 = 0u64
+    while bi < base.len() {
+        let b = base.byte(bi)
+        // Stop single-letter parsing at version digits (`2p0`) or multi-letter prefixes (`z`/`s`/`x`).
+        if b == 122u8 || b == 115u8 || b == 120u8 {
+            let tail = riscv_strip_ext_version(base[bi..base.len()].clone())
+            if tail.len() > 0u64 { push_comma_feature(mut out, "+$tail") }
+            break
+        }
+        if b >= 48u8 && b <= 57u8 {
+            // Skip `<major>p<minor>` version suffix attached to the preceding single-letter extension.
+            bi += 1u64
+            while bi < base.len() && base.byte(bi) >= 48u8 && base.byte(bi) <= 57u8 { bi += 1u64 }
+            if bi < base.len() && base.byte(bi) == 112u8 {
+                bi += 1u64
+                while bi < base.len() && base.byte(bi) >= 48u8 && base.byte(bi) <= 57u8 { bi += 1u64 }
+            }
+            continue
+        }
+        if b == 103u8 {
+            // `g` = `imafd_zicsr_zifencei`
+            push_comma_feature(mut out, "+m,+a,+f,+d,+zicsr,+zifencei")
+        } else if b == 109u8 { push_comma_feature(mut out, "+m") }
+        else if b == 97u8 { push_comma_feature(mut out, "+a") }
+        else if b == 102u8 { push_comma_feature(mut out, "+f") }
+        else if b == 100u8 { push_comma_feature(mut out, "+d") }
+        else if b == 99u8 { push_comma_feature(mut out, "+c") }
+        else if b == 98u8 { push_comma_feature(mut out, "+b") }
+        else if b == 118u8 { push_comma_feature(mut out, "+v") }
+        else if b == 101u8 { push_comma_feature(mut out, "+e") }
+        bi += 1u64
+    }
+    let pi: u64 = 1u64
+    while pi < parts.len() {
+        let ext = riscv_strip_ext_version(parts[pi].clone())
+        if ext.len() > 0u64 { push_comma_feature(mut out, "+$ext") }
+        pi += 1u64
+    }
+    out
+}
+
+/// Comma-separated LLVM `target-features` string for RISC-V driver flags (`-march=rv32...`,
+/// `-msave-restore`, `-mno-save-restore`), preserving last-flag-wins semantics.
+pub fn riscv_driver_feature_attrs(flags: [str]) -> str {
+    let last_march: Option<str> = Option.None
+    let save_restore: Option<bool> = Option.None
+    let i: u64 = 0u64
+    let n = flags.len()
+    while i < n {
+        match step_cc_flag(flags, i) {
+            CcFlagStep.Driver { flag, next } => {
+                if riscv_is_rv_march(flag) {
+                    last_march = Option.Some(flag.clone())
+                } else if flag == "-msave-restore" {
+                    save_restore = Option.Some(true)
+                } else if flag == "-mno-save-restore" {
+                    save_restore = Option.Some(false)
+                }
+                i = next
+            }
+            CcFlagStep.FeatureList { next, .. } | CcFlagStep.Skip { next } => i = next
+        }
+    }
+    let out: str = ""
+    if last_march is .Some(m) {
+        let feats = riscv_march_feature_attrs(m)
+        if feats != "" { push_comma_feature(mut out, feats) }
+    }
+    match save_restore {
+        Option.Some(true) => push_comma_feature(mut out, "+save-restore")
+        Option.Some(false) => push_comma_feature(mut out, "-save-restore")
+        Option.None => ()
+    }
+    out
+}
+
 priv fn arm_cpu_crypto(cpu: str) -> ArmCrypto {
     // Bare -march=armv9-a and Armv9 Neoverse CPUs (n2/v2/n3/v3/v3ae) leave crypto/PMULL
     // optional in Clang; only Armv8 Neoverse defaults, NVIDIA Grace, and Apple Silicon enable them by default.

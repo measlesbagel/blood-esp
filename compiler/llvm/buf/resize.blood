@@ -585,6 +585,10 @@ priv fn emit_agg_zero_cmp(mut out: str, fe: FnEmitter, n: u64, elem: u32, base_a
     let base = reg_cell(fe, elem)
     // `body/places.blood`'s `ptr_idx_ty` is `priv`; match its width spelling here.
     let idx_ty: str = if fe.ptr_width is PtrWidth.B32 { "i32" } else { "i64" }
+    let has_i64 = for li in 0..leaves.len() {
+        if leaves[li].kind is ZeroLeafKind.Int64 { break true }
+    } else { false }
+    let acc_ty: str = if loads_32_bit_lens(fe) && !has_i64 { "i32" } else { "i64" }
     let acc: str = ""
     for li in 0..leaves.len() {
         let leaf = leaves[li]
@@ -609,14 +613,16 @@ priv fn emit_agg_zero_cmp(mut out: str, fe: FnEmitter, n: u64, elem: u32, base_a
             ZeroLeafKind.Int8 => {
                 let raw = ir_id2("%bfar_", n, li)
                 push_ir_load(mut out, fe, raw, "i8", lp, al)
-                inst_ir2(mut out, fe, "  ~0 = zext i8 ~1 to i64", w, raw)
+                inst_ir3(mut out, fe, "  ~0 = zext i8 ~1 to ~2", w, raw, acc_ty)
             }
             ZeroLeafKind.Int16 => {
                 let raw = ir_id2("%bfar_", n, li)
                 push_ir_load(mut out, fe, raw, "i16", lp, al)
-                inst_ir2(mut out, fe, "  ~0 = zext i16 ~1 to i64", w, raw)
+                inst_ir3(mut out, fe, "  ~0 = zext i16 ~1 to ~2", w, raw, acc_ty)
             }
-            ZeroLeafKind.Int32 => {
+            ZeroLeafKind.Int32 => if acc_ty == "i32" {
+                push_ir_load(mut out, fe, w, "i32", lp, al)
+            } else {
                 let raw = ir_id2("%bfar_", n, li)
                 push_ir_load(mut out, fe, raw, "i32", lp, al)
                 inst_ir2(mut out, fe, "  ~0 = zext i32 ~1 to i64", w, raw)
@@ -627,11 +633,11 @@ priv fn emit_agg_zero_cmp(mut out: str, fe: FnEmitter, n: u64, elem: u32, base_a
             acc = w
         } else {
             let orv = ir_id2("%bfao_", n, li)
-            inst_ir3(mut out, fe, "  ~0 = or i64 ~1, ~2", orv, acc, w)
+            inst_ir4(mut out, fe, "  ~0 = or ~1 ~2, ~3", orv, acc_ty, acc, w)
             acc = orv
         }
     }
-    push_ir_icmp(mut out, fe, bfzt, IcmpPred.Eq, "i64", acc, "0")
+    push_ir_icmp(mut out, fe, bfzt, IcmpPred.Eq, acc_ty, acc, "0")
 }
 
 priv fn push_buf_filled(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, elem_ty: u32, elem: u32, r: u32) fails { BodyGap } {

@@ -120,25 +120,25 @@ test "buf_len_range_md emits [1, CAP_LIMIT) only for live NonEmptyVec.items" {
     let nested = BirPlace { root: 2, projections: [BirProj.Field { field_idx: 0, field_ty: 2 }, items_p] }
     let via_view = BirPlace { root: 3, projections: [BirProj.Deref { elem_ty: 2, mutable: false }, items_p] }
     let via_mut = BirPlace { root: 4, projections: [BirProj.Deref { elem_ty: 2, mutable: true }, items_p] }
-    assert buf_len_range_md(c, fe, m, memo, owned, 1, 1) == r1
-    assert buf_len_range_md(c, fe, m, memo, nested, 1, 1) == r1
-    assert buf_len_range_md(c, fe, m, memo, via_view, 1, 1) == r1
-    assert buf_len_range_md(c, fe, m, memo, via_mut, 1, 1) == r1
+    assert buf_len_range_md(c, fe, m, mut memo, owned, 1, 1) == r1
+    assert buf_len_range_md(c, fe, m, mut memo, nested, 1, 1) == r1
+    assert buf_len_range_md(c, fe, m, mut memo, via_view, 1, 1) == r1
+    assert buf_len_range_md(c, fe, m, mut memo, via_mut, 1, 1) == r1
 
     // Plain Vec.items and thin view buf<u64> keep [0, CAP_LIMIT).
     let plain_vec = BirPlace { root: 1, projections: [items_p] }
     let view_buf = BirPlace { root: 5, projections: [] }
-    assert buf_len_range_md(c, fe, m, memo, plain_vec, 1, 1) == r0
-    assert buf_len_range_md(c, fe, m, memo, view_buf, 7, 1) == r0
-    assert buf_len_range_md(c, fe, m, memo, owned, 7, 1) == r0
+    assert buf_len_range_md(c, fe, m, mut memo, plain_vec, 1, 1) == r0
+    assert buf_len_range_md(c, fe, m, mut memo, view_buf, 7, 1) == r0
+    assert buf_len_range_md(c, fe, m, mut memo, owned, 7, 1) == r0
 
     // Union-projected and non-Init slots omit !range completely.
     let via_union = BirPlace { root: 6, projections: [BirProj.UnionField { field_idx: 0, field_ty: 2 }, items_p] }
     let uninit = BirPlace { root: 7, projections: [items_p] }
     let maybe = BirPlace { root: 8, projections: [items_p] }
-    assert buf_len_range_md(c, fe, m, memo, via_union, 1, 1) == ""
-    assert buf_len_range_md(c, fe, m, memo, uninit, 1, 1) == ""
-    assert buf_len_range_md(c, fe, m, memo, maybe, 1, 1) == ""
+    assert buf_len_range_md(c, fe, m, mut memo, via_union, 1, 1) == ""
+    assert buf_len_range_md(c, fe, m, mut memo, uninit, 1, 1) == ""
+    assert buf_len_range_md(c, fe, m, mut memo, maybe, 1, 1) == ""
 }
 
 test "live buffer ops emit [1, CAP_LIMIT) on NonEmptyVec.items and [0, CAP_LIMIT) on view buf" {

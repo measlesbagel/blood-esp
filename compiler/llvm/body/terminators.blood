@@ -654,13 +654,32 @@ priv fn push_idiom_len_load(mut out: str, fe: FnEmitter, ptr_tmp: str, dst: str,
     push_ir_load(mut out, fe, dst, "i64", ptr_tmp, 8)
 }
 
+priv fn push_idiom_load_slot_u64(mut out: str, fe: FnEmitter, dst: str, slot: u32, ptr: str) {
+    if word_range_slot_u32(fe.word_range, slot) {
+        inst_ir2(mut out, fe, "  ~0.w = load i32, ptr ~1, align 4", dst, ptr)
+        inst_ir1(mut out, fe, "  ~0 = zext i32 ~0.w to i64", dst)
+    } else {
+        push_ir_load(mut out, fe, dst, "i64", ptr, 8)
+    }
+}
+
+priv fn push_idiom_store_slot_u64(mut out: str, mut fe: FnEmitter, val: str, slot: u32, ptr: str) {
+    if word_range_slot_u32(fe.word_range, slot) {
+        let t = ir_id("%li_w_", fresh_tmp(mut fe))
+        inst_ir2(mut out, fe, "  ~0 = trunc i64 ~1 to i32", t, val)
+        push_ir_store(mut out, fe, "i32", t, ptr, 4)
+    } else {
+        push_ir_store(mut out, fe, "i64", val, ptr, 8)
+    }
+}
+
 priv fn push_idiom_u64(mut out: str, fe: FnEmitter, tag: str, n: u64, v: IdiomScalar) -> str fails { BodyGap } {
     match v {
         .Const(val) => ir_id("", val)
         .Slot(slot) => {
             let p = slot_ptr(fe, slot)?
             let r = ir_id(tag, n)
-            push_ir_load(mut out, fe, r, "i64", p, 8)
+            push_idiom_load_slot_u64(mut out, fe, r, slot, p)
             r
         }
         .SliceLen(slot) => match fe.frame.slots[slot.to_u64()] {
@@ -755,7 +774,7 @@ priv fn push_loop_idiom_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: B
             let j_ptr = slot_ptr(fe, copy.idx_slot)?
             let nid = ir_id("", n)
             let hdr_s = ir_id("", header.to_u64())
-            inst_ir2(mut out, fe, "  %li_j0_~0 = load i64, ptr ~1, align 8", nid, j_ptr)
+            push_idiom_load_slot_u64(mut out, fe, ir_id("%li_j0_", n), copy.idx_slot, j_ptr)
             inst_ir1(mut out, fe, "  %li_jz_~0 = icmp eq i64 %li_j0_~0, 0", nid)
             let d0_s = push_idiom_u64(mut out, fe, "%li_d0_", n, copy.d0)?
             let s0_s = push_idiom_u64(mut out, fe, "%li_s0_", n, copy.s0)?
@@ -821,7 +840,7 @@ priv fn push_loop_idiom_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: B
                 inst_ir1(mut out, fe, "  br label %li_done_~0", nid)
                 push_ir_label_id(mut out, "li_done_", n)
             }
-            push_ir_store(mut out, fe, "i64", tk_s, j_ptr, 8)
+            push_idiom_store_slot_u64(mut out, mut fe, tk_s, copy.idx_slot, j_ptr)
             inst_push(mut out, fe, exit_br)
         }
         LoopIdiomKind.ReadLe { read } => {
@@ -839,7 +858,7 @@ priv fn push_loop_idiom_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: B
             let ok_s = ir_id("%li_ok0_", n)
             inst_ir2(mut out, fe, "  ~0 = and i1 %li_lt_~1, %li_ge_~1", ok_s, nid)
             if !read.idx_init_zero {
-                inst_ir2(mut out, fe, "  %li_i0_~0 = load i64, ptr ~1, align 8", nid, i_ptr)
+                push_idiom_load_slot_u64(mut out, fe, ir_id("%li_i0_", n), read.idx_slot, i_ptr)
                 inst_ir1(mut out, fe, "  %li_iz_~0 = icmp eq i64 %li_i0_~0, 0", nid)
                 let ok1 = ir_id("%li_ok1_", n)
                 inst_ir3(mut out, fe, "  ~0 = and i1 ~1, %li_iz_~2", ok1, ok_s, nid)
@@ -867,10 +886,16 @@ priv fn push_loop_idiom_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: B
                 inst_ir4(mut out, fe, "  ~0 = zext i~1 ~2 to i~3", ext, load_bits_s, ld, v_bits_s)
                 ext
             } else { ld }
-            inst_ir4(mut out, fe, "  %li_vo_~0 = load i~1, ptr ~2, align ~3", nid, v_bits_s, v_ptr, v_al_s)
-            inst_ir3(mut out, fe, "  %li_vn_~0 = or i~1 %li_vo_~0, ~2", nid, v_bits_s, val_s)
-            inst_ir4(mut out, fe, "  store i~0 %li_vn_~1, ptr ~2, align ~3", v_bits_s, nid, v_ptr, v_al_s)
-            push_ir_store(mut out, fe, "i64", ws, i_ptr, 8)
+            if v_bits == 64u64 && word_range_slot_u32(fe.word_range, read.acc_slot) {
+                push_idiom_load_slot_u64(mut out, fe, ir_id("%li_vo_", n), read.acc_slot, v_ptr)
+                inst_ir2(mut out, fe, "  %li_vn_~0 = or i64 %li_vo_~0, ~1", nid, val_s)
+                push_idiom_store_slot_u64(mut out, mut fe, ir_id("%li_vn_", n), read.acc_slot, v_ptr)
+            } else {
+                inst_ir4(mut out, fe, "  %li_vo_~0 = load i~1, ptr ~2, align ~3", nid, v_bits_s, v_ptr, v_al_s)
+                inst_ir3(mut out, fe, "  %li_vn_~0 = or i~1 %li_vo_~0, ~2", nid, v_bits_s, val_s)
+                inst_ir4(mut out, fe, "  store i~0 %li_vn_~1, ptr ~2, align ~3", v_bits_s, nid, v_ptr, v_al_s)
+            }
+            push_idiom_store_slot_u64(mut out, mut fe, ws, read.idx_slot, i_ptr)
             inst_push(mut out, fe, exit_br)
         }
         LoopIdiomKind.ReverseSwap { swap } => {
@@ -885,8 +910,8 @@ priv fn push_loop_idiom_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: B
             push_loop_guard_target(mut exit_lbl, header, exit_bb, idioms, hoists)
             let lo0 = ir_id("%li_lo0_", n)
             let hi0 = ir_id("%li_hi0_", n)
-            push_ir_load(mut out, fe, lo0, "i64", lo_ptr, 8)
-            push_ir_load(mut out, fe, hi0, "i64", hi_ptr, 8)
+            push_idiom_load_slot_u64(mut out, fe, lo0, swap.lo_slot, lo_ptr)
+            push_idiom_load_slot_u64(mut out, fe, hi0, swap.hi_slot, hi_ptr)
             inst_ir3(mut out, fe, "  %li_lt_~0 = icmp ult i64 ~1, ~2", nid, lo0, hi0)
             inst_ir2(mut out, fe, "  br i1 %li_lt_~0, label %li_sw_~0, label ~1", nid, exit_lbl)
             push_ir_label_id(mut out, "li_sw_", n)
@@ -906,8 +931,8 @@ priv fn push_loop_idiom_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: B
             let hi1 = ir_id("%li_hi1_", n)
             inst_ir2(mut out, fe, "  ~0 = add nuw i64 ~1, 1", lo1, lo0)
             inst_ir2(mut out, fe, "  ~0 = sub nuw i64 ~1, 1", hi1, hi0)
-            push_ir_store(mut out, fe, "i64", lo1, lo_ptr, 8)
-            push_ir_store(mut out, fe, "i64", hi1, hi_ptr, 8)
+            push_idiom_store_slot_u64(mut out, mut fe, lo1, swap.lo_slot, lo_ptr)
+            push_idiom_store_slot_u64(mut out, mut fe, hi1, swap.hi_slot, hi_ptr)
             inst_ir1(mut out, fe, "  br label %bb_~0", ir_id("", header.to_u64()))
         }
     }

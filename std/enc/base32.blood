@@ -294,7 +294,7 @@ priv fn enc_b32_scalar(bytes: [u8], from_group: u64, len: u64, alphabet: std.enc
 @inline @overflow(wrap)
 priv fn enc_b32_into(bytes: [u8], len: u64, alphabet: std.enc.Base32, mut dst: [u8]) {
     let groups: u64 = len / 5u64
-    let done: u64 = if groups >= 2u64 && bytes.len >= 16u64 { enc_b32_bulk(bytes, groups, mut dst, base32_is_standard(alphabet)) } else { 0u64 }
+    let done: u64 = if !std.os.rtos() && groups >= 2u64 && bytes.len >= 16u64 { enc_b32_bulk(bytes, groups, mut dst, base32_is_standard(alphabet)) } else { 0u64 }
     if done < groups || len - groups * 5u64 > 0u64 { enc_b32_scalar(bytes, done, len, alphabet, mut dst) }
 }
 

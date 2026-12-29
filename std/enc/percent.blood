@@ -364,7 +364,7 @@ priv fn percent_find_stop_long(bytes: [u8], set: std.enc.PercentSet) -> u64 {
 @overflow(wrap)
 priv fn percent_find_stop(bytes: [u8], set: std.enc.PercentSet) -> u64 {
     let len = bytes.len()
-    if len < 16 {
+    if std.os.rtos() || len < 16 {
         let keep_mask = (1 << percent_set_index(set)).to_u8()
         let i = 0
         while i < len {
@@ -397,7 +397,7 @@ priv fn percent_count_escaped_from(bytes: [u8], from: u64, set: std.enc.PercentS
     let form = set is .Form
     let i = from
     let extra = 0
-    if n >= 32 && i <= n - 32 {
+    if !std.os.rtos() && n >= 32 && i <= n - 32 {
         let lo_lut = percent_lo_lut32(set)
         let hi_lut = std.simd.u8x32.from_array(PERCENT_KEEP_HI32)
         let lim32 = n - 32
@@ -515,7 +515,7 @@ priv fn percent_encode_from(
     let word_base = percent_set_index(set) << 8
     let i = from
     let at = at0
-    if n >= 32 && i <= n - 32 {
+    if !std.os.rtos() && n >= 32 && i <= n - 32 {
         let lim32 = n - 32
         let lo_lut = percent_lo_lut32(set)
         let hi_lut = std.simd.u8x32.from_array(PERCENT_KEEP_HI32)
@@ -723,12 +723,12 @@ priv fn percent_find_special(bytes: [u8], from: u64, to: u64, plus: PlusMode) ->
 @overflow(wrap)
 priv fn percent_decoded_len(s: [u8], from: u64) -> u64 fails { std.Malformed } requires from <= s.len {
     let n: u64 = s.len; let i: u64 = from; let esc: u64 = 0u64
-    let pct: simd<u8, 32> = std.simd.u8x32.splat(37u8)
-    let c208: simd<u8, 32> = std.simd.u8x32.splat(208u8); let c32: simd<u8, 32> = std.simd.u8x32.splat(32u8)
-    let c207: simd<u8, 32> = std.simd.u8x32.splat(207u8); let c9: simd<u8, 32> = std.simd.u8x32.splat(9u8)
-    let c5: simd<u8, 32> = std.simd.u8x32.splat(5u8); let c10: simd<u8, 32> = std.simd.u8x32.splat(10u8)
-    let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8)
-    if n >= 34 {
+    if !std.os.rtos() && n >= 34 {
+        let pct: simd<u8, 32> = std.simd.u8x32.splat(37u8)
+        let c208: simd<u8, 32> = std.simd.u8x32.splat(208u8); let c32: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+        let c207: simd<u8, 32> = std.simd.u8x32.splat(207u8); let c9: simd<u8, 32> = std.simd.u8x32.splat(9u8)
+        let c5: simd<u8, 32> = std.simd.u8x32.splat(5u8); let c10: simd<u8, 32> = std.simd.u8x32.splat(10u8)
+        let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8)
         let lim34 = n - 34
         while i <= lim34 {
             let i0 = i
@@ -772,6 +772,7 @@ priv fn percent_decode_bulk(
     plus: PlusMode,
     mut dst: [u8],
 ) -> (u64, u64, bool) {
+    if std.os.rtos() { return (hit, hit, false) }
     let n = bytes.len()
     let i = hit
     let w = hit

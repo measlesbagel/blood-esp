@@ -980,6 +980,10 @@ pub fn push_solved_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
         OwnershipOp.Fill { access, src } | OwnershipOp.Replace { access, src } => {
             let place = access_place(access)
             invalidate_union_caps(mut out, fe, place)
+            if place.projections.len() == 0 && fe.frame.slots[place.root.to_u64()] is SlotStorage.Ptr { name } && word_range_slot_u32(fe.word_range, place.root) {
+                push_ir_store(mut out, fe, "i32", word32_ssa(fe, operand_reg(src)), name, 4)
+                return
+            }
             if op is OwnershipOp.Fill && place.projections.len() == 0 && fe.frame.slots[place.root.to_u64()] is SlotStorage.IndirectPtr {
                 let sreg = operand_reg(src)
                 if (src is BirValueUse.Inspect || !owns_buf_or_unknown(m, c.f.slots[place.root.to_u64()].ty, mut memo.abi)) && reg_borrow_place_slot(fe, sreg) is Option.Some(value) && value == place.root { return }

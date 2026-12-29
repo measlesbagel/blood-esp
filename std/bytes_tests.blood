@@ -4215,3 +4215,33 @@ test "seeded decimal, hex, and radix formatting and parsing round-trip across ra
         }
     }
 }
+
+namespace std.bytes;
+
+test "Bytes RTOS outlined push helpers match default push methods on grow and fast paths" {
+    for init_cap in [0u64, 256u64] {
+        let a: std.bytes.Bytes = std.bytes.Bytes.with_capacity(init_cap)
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(init_cap)
+        a.push_byte(0x41u8); bytes_push_byte_rtos(mut b, 0x41u8)
+        a.push_u16_le(0x1234u16); bytes_push_u16_le_rtos(mut b, 0x1234u16)
+        a.push_u24_le(0x987654u32); bytes_push_u24_le_rtos(mut b, 0x987654u32)
+        a.push_u32_le(0xDEAD_BEEFu32); bytes_push_u32_le_rtos(mut b, 0xDEAD_BEEFu32)
+        a.push_u64_le(0x0102_0304_0506_0708u64); bytes_push_u64_le_rtos(mut b, 0x0102_0304_0506_0708u64)
+        a.push_u24_be(0xABCDEFu32); bytes_push_u24_be_rtos(mut b, 0xABCDEFu32)
+        a.push_str(""); bytes_push_str_rtos(mut b, "")
+        a.push_str("{\"k\":"); bytes_push_str_rtos(mut b, "{\"k\":")
+        a.push_str_range("hello_world", 6u64, 5u64); bytes_push_str_range_rtos(mut b, "hello_world", 6u64, 5u64)
+        a.push_str_range("abc", 1u64, 0u64); bytes_push_str_range_rtos(mut b, "abc", 1u64, 0u64)
+        let raw: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        a.push_bytes(raw); bytes_push_bytes_rtos(mut b, raw)
+        a.push_u64(0u64); bytes_push_u64_rtos(mut b, 0u64)
+        a.push_u64(4294967295u64); bytes_push_u64_rtos(mut b, 4294967295u64)
+        a.push_u64(4294967296u64); bytes_push_u64_rtos(mut b, 4294967296u64)
+        a.push_u64(std.u64.MAX); bytes_push_u64_rtos(mut b, std.u64.MAX)
+        a.push_i64(0i64); bytes_push_i64_rtos(mut b, 0i64)
+        a.push_i64(0i64 - 4294967296i64); bytes_push_i64_rtos(mut b, 0i64 - 4294967296i64)
+        a.push_i64(std.i64.MIN); bytes_push_i64_rtos(mut b, std.i64.MIN)
+        assert a.len() == b.len()
+        assert std.bytes.eq(a.view_of(), b.view_of())
+    }
+}
