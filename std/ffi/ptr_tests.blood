@@ -105,3 +105,25 @@ test "Ptr.byte_add and MutPtr.byte_add advance by raw bytes including on zero-si
         assert mu.byte_add(7u64).raw() == 4103u64
     }
 }
+
+test "Ptr and MutPtr volatile MMIO reads and writes round-trip u8, u16, u32, and u64" {
+    if std.os.target_os() == 2u8 { return }
+    provide { HeapProbe } {
+        let out: Option<std.ffi.Ptr<u8>> = Option.None
+        if HeapProbe.alloc(mut out, std.ffi.CSize.from_u64(16u64), std.ffi.CSize.from_u64(32u64)) != 0 { assert false; return }
+        let Option.Some(at) = out else { assert false; return }
+        provide { std.Unsafe } {
+            let base = std.ffi.MutPtr.from_raw<u8>(at.raw())
+            let ro = std.ffi.Ptr.as_const(base)
+            base.write_volatile_u8(0x5Au8)
+            base.byte_add(2u64).write_volatile_u16(0xBEEFu16)
+            base.byte_add(4u64).write_volatile_u32(0x1234_5678u32)
+            base.byte_add(8u64).write_volatile_u64(0xCAFE_BABE_DEAD_F00Du64)
+            assert base.read_volatile_u8() == 0x5Au8 && ro.read_volatile_u8() == 0x5Au8
+            assert base.byte_add(2u64).read_volatile_u16() == 0xBEEFu16 && ro.byte_add(2u64).read_volatile_u16() == 0xBEEFu16
+            assert base.byte_add(4u64).read_volatile_u32() == 0x1234_5678u32 && ro.byte_add(4u64).read_volatile_u32() == 0x1234_5678u32
+            assert base.byte_add(8u64).read_volatile_u64() == 0xCAFE_BABE_DEAD_F00Du64 && ro.byte_add(8u64).read_volatile_u64() == 0xCAFE_BABE_DEAD_F00Du64
+        }
+        HeapProbe.release(at)
+    }
+}

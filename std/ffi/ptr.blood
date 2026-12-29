@@ -30,38 +30,50 @@ pub struct Ptr<T> { priv addr: u64 }
 pub struct MutPtr<T> { priv addr: u64 }
 
 /// The null pointer, for a table or an out-parameter filled whole.
+@inline(always)
 pub fn Ptr.null<T>() -> Ptr<T> { Ptr { addr: 0u64 } }
+@inline(always)
 pub fn MutPtr.null<T>() -> MutPtr<T> { MutPtr { addr: 0u64 } }
 
 /// Whether this is the `NULL` C stores, which `Option<Ptr<T>>`'s `None` is too.
+@inline(always)
 pub fn Ptr.is_null<T>(p: Ptr<T>) -> bool { p.addr == 0u64 }
+@inline(always)
 pub fn MutPtr.is_null<T>(p: MutPtr<T>) -> bool { p.addr == 0u64 }
 
 /// The address this holds: C compares it with `NULL`, and Blood never mints another from it.
+@inline(always)
 pub fn Ptr.raw<T>(p: Ptr<T>) -> u64 { p.addr }
+@inline(always)
 pub fn MutPtr.raw<T>(p: MutPtr<T>) -> u64 { p.addr }
 
 /// The read-only view of the same address, as one of `Ptr`'s own definitions: only the type a
 /// `priv` word belongs to builds it, so this is a companion of the type it returns.
+@inline(always)
 pub fn Ptr.as_const<T>(p: MutPtr<T>) -> Ptr<T> { Ptr { addr: p.addr } }
 
 /// The pointer at `addr`, for an address C hands over as an integer (a `dlsym` answer, a
 /// `wl_argument` word, a COM vtable slot). Nothing checks it points at a `T`.
+@inline(always)
 pub fn Ptr.from_raw<T>(addr: u64) -> Ptr<T> needs { std.Unsafe } { Ptr { addr: addr } }
+@inline(always)
 pub fn MutPtr.from_raw<T>(addr: u64) -> MutPtr<T> needs { std.Unsafe } { MutPtr { addr: addr } }
 
 /// The `T` C stored at this address. Reading `NULL` traps before the load instead of faulting
 /// inside it; any other bad address is C's undefined behaviour, which is what `std.Unsafe` buys.
+@inline(always)
 pub fn Ptr.read<T: std.Copy>(p: Ptr<T>) -> T needs { std.Unsafe } {
     ffi_ptr_nonnull(p.addr)
     std.rt.cell_load_at<T>(p.addr)
 }
+@inline(always)
 pub fn MutPtr.read<T: std.Copy>(p: MutPtr<T>) -> T needs { std.Unsafe } {
     ffi_ptr_nonnull(p.addr)
     std.rt.cell_load_at<T>(p.addr)
 }
 
 /// Stores `value` at this address, as C's `*p = value`.
+@inline(always)
 pub fn MutPtr.write<T: std.Copy>(p: MutPtr<T>, move value: T) needs { std.Unsafe } {
     ffi_ptr_nonnull(p.addr)
     std.rt.cell_store_at<T>(p.addr, move value)
@@ -69,23 +81,74 @@ pub fn MutPtr.write<T: std.Copy>(p: MutPtr<T>, move value: T) needs { std.Unsafe
 
 /// The pointer `n` elements on, as C's `p + n`: the step is `size_of<T>()` bytes, so a C
 /// array is walked in its own stride. Stepping a null pointer traps.
+@inline(always)
 pub fn Ptr.add<T>(p: Ptr<T>, n: u64) -> Ptr<T> needs { std.Unsafe } { Ptr { addr: ffi_ptr_step(p.addr, n, std.mem.size_of<T>()) } }
+@inline(always)
 pub fn MutPtr.add<T>(p: MutPtr<T>, n: u64) -> MutPtr<T> needs { std.Unsafe } { MutPtr { addr: ffi_ptr_step(p.addr, n, std.mem.size_of<T>()) } }
 
 /// The pointer `n` bytes on, regardless of `size_of<T>()`, so byte offsets stay exact on
 /// zero-sized types such as `[u8; 0]` (and opaque `()` once unit is zero-sized). Stepping a null
 /// pointer or wrapping the address space traps.
+@inline(always)
 pub fn Ptr.byte_add<T>(p: Ptr<T>, n: u64) -> Ptr<T> needs { std.Unsafe } { Ptr { addr: ffi_ptr_step(p.addr, n, 1u64) } }
+@inline(always)
 pub fn MutPtr.byte_add<T>(p: MutPtr<T>, n: u64) -> MutPtr<T> needs { std.Unsafe } { MutPtr { addr: ffi_ptr_step(p.addr, n, 1u64) } }
 
 /// Element `i` of the C array starting here, as C's `p[i]`.
+@inline(always)
 pub fn Ptr.read_at<T: std.Copy>(p: Ptr<T>, i: u64) -> T needs { std.Unsafe } { p.add(i).read() }
+@inline(always)
 pub fn MutPtr.read_at<T: std.Copy>(p: MutPtr<T>, i: u64) -> T needs { std.Unsafe } { p.add(i).read() }
+@inline(always)
 pub fn MutPtr.write_at<T: std.Copy>(p: MutPtr<T>, i: u64, move value: T) needs { std.Unsafe } { p.add(i).write(move value) }
 
+/// Volatile MMIO reads for naturally aligned non-null addresses. `u8`, `u16`, and `u32` lower to a
+/// single volatile load on every target (including 32-bit RISC-V and Xtensa); `u64` requires a
+/// 64-bit or `wasm32` target.
+@inline(always)
+pub fn Ptr.read_volatile_u8<T>(p: Ptr<T>) -> u8 needs { std.Unsafe } { ffi_ptr_nonnull(p.addr); volatile_load_u8(p.addr) }
+@inline(always)
+pub fn Ptr.read_volatile_u16<T>(p: Ptr<T>) -> u16 needs { std.Unsafe } { ffi_ptr_nonnull(p.addr); volatile_load_u16(p.addr) }
+@inline(always)
+pub fn Ptr.read_volatile_u32<T>(p: Ptr<T>) -> u32 needs { std.Unsafe } { ffi_ptr_nonnull(p.addr); volatile_load_u32(p.addr) }
+@inline(always)
+pub fn Ptr.read_volatile_u64<T>(p: Ptr<T>) -> u64 needs { std.Unsafe } { ffi_ptr_nonnull(p.addr); volatile_load_u64(p.addr) }
+
+@inline(always)
+pub fn MutPtr.read_volatile_u8<T>(p: MutPtr<T>) -> u8 needs { std.Unsafe } { ffi_ptr_nonnull(p.addr); volatile_load_u8(p.addr) }
+@inline(always)
+pub fn MutPtr.read_volatile_u16<T>(p: MutPtr<T>) -> u16 needs { std.Unsafe } { ffi_ptr_nonnull(p.addr); volatile_load_u16(p.addr) }
+@inline(always)
+pub fn MutPtr.read_volatile_u32<T>(p: MutPtr<T>) -> u32 needs { std.Unsafe } { ffi_ptr_nonnull(p.addr); volatile_load_u32(p.addr) }
+@inline(always)
+pub fn MutPtr.read_volatile_u64<T>(p: MutPtr<T>) -> u64 needs { std.Unsafe } { ffi_ptr_nonnull(p.addr); volatile_load_u64(p.addr) }
+
+/// Volatile MMIO writes for naturally aligned non-null addresses. `u8`, `u16`, and `u32` lower to a
+/// single volatile store on every target (including 32-bit RISC-V and Xtensa); `u64` requires a
+/// 64-bit or `wasm32` target.
+@inline(always)
+pub fn MutPtr.write_volatile_u8<T>(p: MutPtr<T>, value: u8) needs { std.Unsafe } { ffi_ptr_nonnull(p.addr); volatile_store_u8(p.addr, value) }
+@inline(always)
+pub fn MutPtr.write_volatile_u16<T>(p: MutPtr<T>, value: u16) needs { std.Unsafe } { ffi_ptr_nonnull(p.addr); volatile_store_u16(p.addr, value) }
+@inline(always)
+pub fn MutPtr.write_volatile_u32<T>(p: MutPtr<T>, value: u32) needs { std.Unsafe } { ffi_ptr_nonnull(p.addr); volatile_store_u32(p.addr, value) }
+@inline(always)
+pub fn MutPtr.write_volatile_u64<T>(p: MutPtr<T>, value: u64) needs { std.Unsafe } { ffi_ptr_nonnull(p.addr); volatile_store_u64(p.addr, value) }
+
+priv fn volatile_load_u8(addr: u64) -> u8 = @intrinsic("volatile_load_at");
+priv fn volatile_load_u16(addr: u64) -> u16 = @intrinsic("volatile_load_at");
+priv fn volatile_load_u32(addr: u64) -> u32 = @intrinsic("volatile_load_at");
+priv fn volatile_load_u64(addr: u64) -> u64 = @intrinsic("volatile_load_at");
+priv fn volatile_store_u8(addr: u64, value: u8) = @intrinsic("volatile_store_at");
+priv fn volatile_store_u16(addr: u64, value: u16) = @intrinsic("volatile_store_at");
+priv fn volatile_store_u32(addr: u64, value: u32) = @intrinsic("volatile_store_at");
+priv fn volatile_store_u64(addr: u64, value: u64) = @intrinsic("volatile_store_at");
+
+@inline(always)
 priv fn ffi_ptr_nonnull(addr: u64) requires addr != 0u64 {}
 
 /// `addr + n * size`, trapping on a null base or a step that wraps the address space.
+@inline(always)
 @overflow(trap)
 priv fn ffi_ptr_step(addr: u64, n: u64, size: u64) -> u64 {
     ffi_ptr_nonnull(addr)
