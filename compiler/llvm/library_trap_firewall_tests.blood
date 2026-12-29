@@ -629,9 +629,9 @@ test "the ESP-IDF runtime is the native one over newlib, with an aligned heap" {
         // All ESP-IDF targets use the runtime's own compact `__blood_setjmp`/`__blood_longjmp`.
         let sj = target_setjmp_abi(target)
         assert sj.setjmp_sym == "__blood_setjmp" && sj.longjmp_sym == "__blood_longjmp"
-        assert sj.jmp_buf_bytes == (if xtensa { 36u64 } else if p4 { 104u64 } else { 56u64 })
+        assert sj.jmp_buf_bytes == (if xtensa { 36u64 } else if p4 { 112u64 } else { 56u64 })
         assert ir.contains("module asm \"__blood_longjmp:\"") && ir.contains("call void @__blood_longjmp(ptr %jp, i32 1)") && ir.contains("declare void @__blood_longjmp(ptr, i32) noreturn nounwind")
-        assert ir.contains("fsw fs0, 56(a0)") == p4
+        assert ir.contains("csrr t0, mstatus") == p4 && ir.contains("fsw fs0, 60(a0)") == p4
         assert ir.contains("define private ") != xtensa
         assert ir.contains("\"frame-pointer\"=\"none\"")
     }

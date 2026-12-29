@@ -487,6 +487,7 @@ test "write_decimal_rtos and write_i64_rtos match write_decimal and write_i64 ac
         let tiny: [u8] = std.slice.new<u8>(2u64, 0x77u8)
         assert write_decimal_rtos(mut tiny, 5u64, 4294967296u64) == 15u64
         assert write_i64_rtos(mut tiny, 5u64, 0i64 - 4294967296i64) == 16u64
+        assert write_i64_rtos(mut tiny, std.u64.MAX, 0i64 - 5i64) == 1u64
         assert tiny[0] == 0x77u8 && tiny[1] == 0x77u8
     }
 }

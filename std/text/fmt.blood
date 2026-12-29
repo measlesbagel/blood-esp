@@ -181,8 +181,10 @@ priv fn write_i64_rtos(mut out: [u8], at: u64, x: i64) -> u64 {
         let mag: u64 = std.i64.unsigned_abs(x);
         if at < out.len {
             out[at] = 45u8;
-        };
-        write_decimal_rtos(mut out, at + 1u64, mag)
+            write_decimal_rtos(mut out, at + 1u64, mag)
+        } else {
+            at + 1u64 + std.text.decimal_len(mag)
+        }
     } else {
         write_decimal_rtos(mut out, at, x.to_u64())
     }

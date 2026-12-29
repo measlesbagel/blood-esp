@@ -784,6 +784,26 @@ pub fn riscv_is_rv_march(f: str) -> bool {
     true
 }
 
+/// Strip a trailing RISC-V ISA version suffix (`<digits>p<digits>` or `<digits>`) from an extension token.
+priv fn riscv_strip_ext_version(ext: str) -> str {
+    let n = ext.len()
+    let end = n
+    while end > 0u64 {
+        let b = ext.byte(end - 1u64)
+        if b >= 48u8 && b <= 57u8 { end -= 1u64 } else { break }
+    }
+    if end < n && end > 0u64 && ext.byte(end - 1u64) == 112u8 {
+        let p_end = end - 1u64
+        let d_end = p_end
+        while d_end > 0u64 {
+            let b = ext.byte(d_end - 1u64)
+            if b >= 48u8 && b <= 57u8 { d_end -= 1u64 } else { break }
+        }
+        if d_end < p_end { end = d_end }
+    }
+    ext[0u64..end].clone()
+}
+
 /// Convert a RISC-V `-march=rv32<exts>` / `-march=rv64<exts>` string into comma-separated LLVM
 /// `target-features` (`+m,+a,+f,+c,+zicsr,+zifencei`, etc.).
 priv fn riscv_march_feature_attrs(flag: str) -> str {
@@ -796,6 +816,22 @@ priv fn riscv_march_feature_attrs(flag: str) -> str {
     let bi: u64 = 0u64
     while bi < base.len() {
         let b = base.byte(bi)
+        // Stop single-letter parsing at version digits (`2p0`) or multi-letter prefixes (`z`/`s`/`x`).
+        if b == 122u8 || b == 115u8 || b == 120u8 {
+            let tail = riscv_strip_ext_version(base[bi..base.len()].clone())
+            if tail.len() > 0u64 { push_comma_feature(mut out, "+$tail") }
+            break
+        }
+        if b >= 48u8 && b <= 57u8 {
+            // Skip `<major>p<minor>` version suffix attached to the preceding single-letter extension.
+            bi += 1u64
+            while bi < base.len() && base.byte(bi) >= 48u8 && base.byte(bi) <= 57u8 { bi += 1u64 }
+            if bi < base.len() && base.byte(bi) == 112u8 {
+                bi += 1u64
+                while bi < base.len() && base.byte(bi) >= 48u8 && base.byte(bi) <= 57u8 { bi += 1u64 }
+            }
+            continue
+        }
         if b == 103u8 {
             // `g` = `imafd_zicsr_zifencei`
             push_comma_feature(mut out, "+m,+a,+f,+d,+zicsr,+zifencei")
@@ -811,7 +847,7 @@ priv fn riscv_march_feature_attrs(flag: str) -> str {
     }
     let pi: u64 = 1u64
     while pi < parts.len() {
-        let ext = parts[pi]
+        let ext = riscv_strip_ext_version(parts[pi].clone())
         if ext.len() > 0u64 { push_comma_feature(mut out, "+$ext") }
         pi += 1u64
     }

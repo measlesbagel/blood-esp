@@ -269,10 +269,11 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
     out
 }
 
-/// Whether `flags` already specifies a RISC-V CPU or ISA (`-mcpu=` or `-march=rv...`).
+/// Whether `flags` already specifies a concrete RISC-V CPU or ISA (`-mcpu=<chip>` or `-march=rv...`).
+/// Bare `-mcpu=generic-rv32` does not carry target extensions, so it keeps the target's default `-march=`.
 priv fn emit_flags_has_rv_isa(flags: Vec<str>) -> bool {
     for f in flags {
-        if f.starts_with("-mcpu=") || compiler.riscv_is_rv_march(f) { return true }
+        if (f.starts_with("-mcpu=") && f != "-mcpu=generic-rv32") || compiler.riscv_is_rv_march(f) { return true }
     }
     false
 }

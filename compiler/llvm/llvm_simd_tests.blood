@@ -4571,4 +4571,8 @@ test "riscv_is_rv_march and riscv_driver_feature_attrs parse RV32 ISA flags and 
     assert riscv_driver_feature_attrs(c3_sr.view_of()) == "+m,+c,+zicsr,+zifencei,+save-restore"
     let p4_nosr: Vec<str> = ["-Os", "-mcpu=esp32p4", "-mabi=ilp32f", "-msave-restore", "-mno-save-restore"]
     assert riscv_driver_feature_attrs(p4_nosr.view_of()) == "-save-restore"
+    let ver: Vec<str> = ["-march=rv32imafc2p0_zicsr2p0_zifencei2p0"]
+    assert riscv_driver_feature_attrs(ver.view_of()) == "+m,+a,+f,+c,+zicsr,+zifencei"
+    let unsep: Vec<str> = ["-march=rv32imaczba"]
+    assert riscv_driver_feature_attrs(unsep.view_of()) == "+m,+a,+c,+zba"
 }

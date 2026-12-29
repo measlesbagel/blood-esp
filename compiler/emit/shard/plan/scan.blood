@@ -227,11 +227,12 @@ priv fn emit_cache_resolved_from_dec(prog: blood.query.ClosedBundle, cu: blood.q
     cache.insert(cu.id, rc)
 }
 
-/// Target OS key byte folded into `emit_unit_scan_key_into` (`0..=3` for known targets, `255`
-/// for synthetic bundles with no valid triple).
+/// Target OS + RTOS key byte folded into `emit_unit_scan_key_into` (`0..=3` for non-RTOS targets,
+/// `0x80 | tag` for ESP-IDF RTOS targets so `wasm32` and `esp32*` never collide in the scan cache,
+/// and `255` for synthetic bundles with no valid triple).
 priv fn emit_target_os_key_byte(triple: str) -> u8 {
     match compiler.target_from_triple(triple) {
-        Option.Some(on) => compiler.target_os_tag(on)
+        Option.Some(on) => compiler.target_os_tag(on) | (if compiler.target_is_esp_idf(on) { 0x80u8 } else { 0u8 })
         Option.None => 255u8
     }
 }
@@ -483,7 +484,7 @@ priv fn TargetDeadWalk.seed_roots(mut w: TargetDeadWalk, prog: blood.query.Close
         TargetDeadWalk.mark_live(w.index, prog.unit_by_id, uid, mut w.work)
     }
     if !w.ir_hook_rows.is_empty() {
-        let target_bit = blood.target_os_bit(emit_target_os_key_byte(prog.target))
+        let target_bit = emit_target_os_bit_opt(compiler.target_from_triple(prog.target))
         for k in 0..w.ir_hook_rows.len() {
             let row_index = w.ir_hook_rows[k]
             if w.work.has_seen(row_index) { continue }

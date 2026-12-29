@@ -110,6 +110,7 @@ priv struct WrLoopBound {
     priv strict: bool
     priv header: u64
     priv body: buf<bool>
+    priv after_write: buf<bool>
 }
 
 /// Verify that `body` is a single-entry natural loop headed at `hu`: block 0 cannot enter the body
@@ -201,7 +202,6 @@ priv fn wr_collect_loop_bounds(
         } else { false }
         if hdr_writes { continue }
         let write_blocks: Vec<u64> = []
-        let all_latches = true
         for b in 0u64..nb {
             if b == hu || !body.get(b) { continue }
             let b0 = start.get(b)
@@ -209,14 +209,35 @@ priv fn wr_collect_loop_bounds(
             let has_w = for j in 0u64..bn {
                 if ops[b0 + j] is BirOp.StorePlace { place, .. } && place.root == slot { break true }
             } else { false }
-            if has_w {
-                write_blocks.push(b)
-                if !(f.blocks[b].term is BirTerminator.Jump { target } && target == h) { all_latches = false }
-            }
+            if has_w { write_blocks.push(b) }
         }
         if write_blocks.len() == 0u64 { continue }
-        if write_blocks.len() > 1u64 && !all_latches { continue }
-        out.push(WrLoopBound { slot, lo_reg: lo_r, bound_reg: hi_r, strict, header: hu, body })
+        // Mark every block in `body \ {hu}` reachable from any write block without passing
+        // through `hu` (including self-loops and inner loops back to a write block itself).
+        let after_write = std.buf.filled<bool>(nb, false)
+        let wl: Vec<u64> = []
+        for wb in write_blocks {
+            for e in blocks[wb].edges {
+                let eu = e.to_u64()
+                if eu < nb && eu != hu && body.get(eu) && !after_write.get(eu) {
+                    after_write.set(eu, true)
+                    wl.push(eu)
+                }
+            }
+        }
+        let wi: u64 = 0u64
+        while wi < wl.len() {
+            let cur_b = wl[wi]
+            wi += 1u64
+            for e in blocks[cur_b].edges {
+                let eu = e.to_u64()
+                if eu < nb && eu != hu && body.get(eu) && !after_write.get(eu) {
+                    after_write.set(eu, true)
+                    wl.push(eu)
+                }
+            }
+        }
+        out.push(WrLoopBound { slot, lo_reg: lo_r, bound_reg: hi_r, strict, header: hu, body, after_write })
     }
     out
 }
@@ -238,28 +259,14 @@ priv fn wr_body_reg_bound(loop_bounds: Vec<WrLoopBound>, block: u64, reg: u32, c
 }
 
 /// Checks if a `LoadPlace(slot)` at `(block, inst_j)` inside `lb.body` is guaranteed to execute
-/// before any write to `lb.slot` on the current iteration of `lb`.
+/// before any write to `lb.slot` on every path since the last pass through `lb.header`.
 priv fn wr_load_before_body_write(
-    f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, lb: WrLoopBound, block: u64, inst_j: u64,
+    _f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, lb: WrLoopBound, block: u64, inst_j: u64,
 ) -> bool {
-    if block == lb.header || !lb.body.get(block) { return false }
+    if block == lb.header || !lb.body.get(block) || lb.after_write.get(block) { return false }
     let b0 = start.get(block)
     for j in 0u64..inst_j {
         if ops[b0 + j] is BirOp.StorePlace { place, .. } && place.root == lb.slot { return false }
-    }
-    let nb = f.blocks.len()
-    for b in 0u64..nb {
-        if b == block || b == lb.header || !lb.body.get(b) { continue }
-        let o0 = start.get(b)
-        let on = f.blocks[b].insts.len()
-        let writes_here = for j in 0u64..on {
-            if ops[o0 + j] is BirOp.StorePlace { place, .. } && place.root == lb.slot { break true }
-        } else { false }
-        if writes_here {
-            if !(f.blocks[b].term is BirTerminator.Jump { target } && target.to_u64() == lb.header) {
-                return false
-            }
-        }
     }
     true
 }
@@ -315,6 +322,12 @@ pub fn plan_word_range(
     let nr = f.reg_types.len()
     let ns = f.slots.len()
     if nr == 0u64 { return word_range_empty() }
+    for b in 0u64..f.blocks.len() {
+        if f.blocks[b].id.to_u64() != b { return word_range_empty() }
+    }
+    for s in 0u64..ns {
+        if f.slots[s].id.to_u64() != s { return word_range_empty() }
+    }
 
     // Count definitions per register so unverified multi-def registers are never narrowed.
     let def_cnt = std.buf.filled<u8>(nr, 0u8)
@@ -697,8 +710,8 @@ pub fn plan_word_range(
         }
     }
     // Verify `add_u32`/`mul_u32`/`shl_u32`, `Copy`/`RtBindBorrow`, `StorePlace`, and `LoadPlace`
-    // invariants so no narrowed op ever references a register without a `.w` shadow.
-    for _ in 0u64..4u64 {
+    // invariants to fixed point so no narrowed op ever references a register without a `.w` shadow.
+    loop () {
         let again = false
         for op in ops {
             match op {
@@ -740,6 +753,7 @@ pub fn plan_word_range(
             }
         }
         if !again { break }
+        continue()
     }
     WordRangePlan { active: any_hit, reg_u32, slot_u32, add_u32, mul_u32, shl_u32 }
 }

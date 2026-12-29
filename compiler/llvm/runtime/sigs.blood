@@ -655,7 +655,7 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
             jmp_buf_bytes: 36,
             jmp_buf_align: 4,
         }
-        // Compact RV32 callee-saved `jmp_buf`: 14 GPRs (56 B) on `esp32c3`, plus 12 FPRs (104 B) on `esp32p4`.
+        // Compact RV32 callee-saved `jmp_buf`: 14 GPRs (56 B) on `esp32c3`, plus `mstatus.FS` flag + 12 FPRs (112 B) on `esp32p4`.
         LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 => TargetSetjmpAbi {
             setjmp_sym: "__blood_setjmp",
             longjmp_sym: "__blood_longjmp",
@@ -664,7 +664,7 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
             frame_intrinsic_sym: .None,
             frame_intrinsic_decl: .None,
             frame_call_ir: .None,
-            jmp_buf_bytes: if t is LlvmTarget.Riscv32Esp32P4 { 104 } else { 56 },
+            jmp_buf_bytes: if t is LlvmTarget.Riscv32Esp32P4 { 112 } else { 56 },
             jmp_buf_align: 4,
         }
         // Exhaustive over `LlvmTarget` so a new target cannot silently inherit 256 B.

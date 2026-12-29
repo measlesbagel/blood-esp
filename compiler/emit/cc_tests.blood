@@ -9010,12 +9010,20 @@ test "RV32 ESP-IDF emit_llvm_options keeps valid target-cpu/features and BLOOD_C
     assert def_o.features == "+m,+a,+f,+c,+zicsr,+zifencei"
 
     // Explicit `BLOOD_CPU=esp32p4` replaces default `-march=` while keeping `-mabi=ilp32f`.
+    let c3 = "riscv32-esp32c3-none-elf"
     assert cc_cross_arch_cpu_override_ok(p4, "esp32p4")
     assert cc_cross_arch_cpu_override_ok(p4, "esp32p4eco4")
+    assert cc_cross_arch_cpu_override_ok(p4, "generic-rv32")
     assert cc_cross_arch_cpu_override_ok(p4, "-msave-restore")
     assert cc_cross_arch_cpu_override_ok(p4, "-march=rv32imafc_zicsr_zifencei_zba_zbb_zbs")
+    assert !cc_cross_arch_cpu_override_ok(p4, "esp32c3")
+    assert !cc_cross_arch_cpu_override_ok(p4, "-march=rv32imac")
+    assert cc_cross_arch_cpu_override_ok(c3, "esp32c3")
+    assert !cc_cross_arch_cpu_override_ok(c3, "esp32p4")
     assert !cc_cross_arch_cpu_override_ok(p4, "x86-64-v3")
     assert !cc_cross_arch_cpu_override_ok(p4, "apple-m1")
+    let gen_flags = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, p4, "generic-rv32", blood.drive_core.LtoMode.Off)
+    assert gen_flags.contains("-mcpu=generic-rv32") && gen_flags.contains("-march=rv32imafc_zicsr_zifencei") && gen_flags.contains("-mabi=ilp32f")
     let rev3_flags = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, p4, "esp32p4", blood.drive_core.LtoMode.Off)
     assert rev3_flags.contains("-mcpu=esp32p4") && rev3_flags.contains("-mabi=ilp32f")
     assert !rev3_flags.contains("-march=rv32imafc_zicsr_zifencei")
