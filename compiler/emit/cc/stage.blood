@@ -362,7 +362,9 @@ priv fn emit_llvm_options_at(cc: CcIdentity, forced: Option<i32>) -> ObjOptions 
     let is_x86_64 = triple.starts_with("x86_64")
     let is_arm64 = triple.starts_with("aarch64") || triple.starts_with("arm64")
     let is_wasm = triple.starts_with("wasm32") || triple.starts_with("wasm64")
-    let default_cpu: str = if is_x86_64 { "x86-64" } else if apple_device { "generic" } else if apple { "apple-m1" } else { "generic" }
+    let is_riscv32 = triple.starts_with("riscv32")
+    let is_riscv = is_riscv32 || triple.starts_with("riscv64")
+    let default_cpu: str = if is_x86_64 { "x86-64" } else if is_riscv32 { "generic-rv32" } else if apple_device { "generic" } else if apple { "apple-m1" } else { "generic" }
     let cpu: str = default_cpu.clone()
     let driver_features: str = ""
     let xclang_features: str = ""
@@ -387,7 +389,7 @@ priv fn emit_llvm_options_at(cc: CcIdentity, forced: Option<i32>) -> ObjOptions 
         if f.starts_with("--target=") {
             continue
         }
-        else if f.starts_with("-march=") && !std.text.contains(f, "+") && !compiler.arm_is_armv_march(f) {
+        else if f.starts_with("-march=") && !std.text.contains(f, "+") && !compiler.arm_is_armv_march(f) && !compiler.riscv_is_rv_march(f) {
             let val = std.text.trim(f[7u64..f.len()])
             cpu = if val == "" || std.text.eq_ignore_ascii_case(val, "native") { default_cpu.clone() } else { val }
         }
@@ -408,6 +410,9 @@ priv fn emit_llvm_options_at(cc: CcIdentity, forced: Option<i32>) -> ObjOptions 
     }
     if is_arm64 {
         emit_push_feature(mut driver_features, compiler.arm_driver_feature_attrs(flags_view))
+    }
+    if is_riscv {
+        emit_push_feature(mut driver_features, compiler.riscv_driver_feature_attrs(flags_view))
     }
     let features = driver_features
     emit_push_feature(mut features, xclang_features)

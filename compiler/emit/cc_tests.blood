@@ -9000,3 +9000,25 @@ test "emit_cc_clang_identity_with rejects explicit LTO/PGO on non-clang* driver 
         assert ok_pgo.flags.contains("-fprofile-generate")
     }
 }
+
+test "RV32 ESP-IDF emit_llvm_options keeps valid target-cpu/features and BLOOD_CPU overrides work" {
+    let p4 = "riscv32-esp32p4-none-elf"
+    let def_flags = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, p4, "", blood.drive_core.LtoMode.Off)
+    assert def_flags.contains("-march=rv32imafc_zicsr_zifencei") && def_flags.contains("-mabi=ilp32f")
+    let def_o = emit_llvm_options(CcIdentity { version: "clang", target: p4.clone(), flags: def_flags, backend: CcBackend.Clang })
+    assert def_o.cpu == "generic-rv32"
+    assert def_o.features == "+m,+a,+f,+c,+zicsr,+zifencei"
+
+    // Explicit `BLOOD_CPU=esp32p4` replaces default `-march=` while keeping `-mabi=ilp32f`.
+    assert cc_cross_arch_cpu_override_ok(p4, "esp32p4")
+    assert cc_cross_arch_cpu_override_ok(p4, "esp32p4eco4")
+    assert cc_cross_arch_cpu_override_ok(p4, "-msave-restore")
+    assert cc_cross_arch_cpu_override_ok(p4, "-march=rv32imafc_zicsr_zifencei_zba_zbb_zbs")
+    assert !cc_cross_arch_cpu_override_ok(p4, "x86-64-v3")
+    assert !cc_cross_arch_cpu_override_ok(p4, "apple-m1")
+    let rev3_flags = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, p4, "esp32p4", blood.drive_core.LtoMode.Off)
+    assert rev3_flags.contains("-mcpu=esp32p4") && rev3_flags.contains("-mabi=ilp32f")
+    assert !rev3_flags.contains("-march=rv32imafc_zicsr_zifencei")
+    let rev3_o = emit_llvm_options(CcIdentity { version: "clang", target: p4, flags: rev3_flags, backend: CcBackend.Clang })
+    assert rev3_o.cpu == "esp32p4" && rev3_o.features == ""
+}

@@ -626,7 +626,7 @@ test "the ESP-IDF runtime is the native one over newlib, with an aligned heap" {
         assert target_setjmp_abi(target).setjmp_sym == (if xtensa { "__blood_setjmp" } else { "setjmp" })
         assert ir.contains("module asm \"__blood_longjmp:\"") == xtensa && ir.contains("call void @__blood_longjmp(ptr %jp, i32 1)") == xtensa
         assert ir.contains("define private ") != xtensa
-        assert ir.contains("\"frame-pointer\"=\"none\"") == xtensa
+        assert ir.contains("\"frame-pointer\"=\"none\"")
     }
 }
 

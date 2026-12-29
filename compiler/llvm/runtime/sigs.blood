@@ -567,10 +567,18 @@ pub fn unit_stack_probe_attrs(target: LlvmTarget) -> str {
     else { STACK_PROBE_NATIVE_ATTRS }
 }
 
-/// Whether units for `t` keep no frame pointer. LLVM's Xtensa backend cannot compile a call with
-/// stack arguments in a function that has one ("Cannot scavenge register"), and Xtensa's register
-/// windows give backtraces without it.
-pub fn unit_frame_pointer_none(t: LlvmTarget) -> bool { target_profile(t).arch is TargetArch.Xtensa }
+/// Whether units for `t` keep no frame pointer.
+/// - Xtensa: LLVM's Xtensa backend cannot compile a call with stack arguments in a function that
+///   has one ("Cannot scavenge register"), and Xtensa's register windows give backtraces without it.
+/// - RISC-V 32 (ESP-IDF): omitting `s0`/`fp` frees a callee-saved GPR, enables 16-bit compressed
+///   `sp`-relative loads/stores (`c.lwsp`/`c.swsp`), shrinks frames, and matches ESP-IDF's own C
+///   compilation (ESP-IDF uses exception/DWARF unwinding, not POSIX signal-frame FP walks).
+pub fn unit_frame_pointer_none(t: LlvmTarget) -> bool {
+    match target_profile(t).arch {
+        TargetArch.Xtensa | TargetArch.Riscv32 => true
+        _ => false
+    }
+}
 
 /// `unit_attrs` with [[unit_stack_probe_attrs]] for `target` and optional `"target-cpu"` /
 /// `"target-features"` appended to `attributes #0`.

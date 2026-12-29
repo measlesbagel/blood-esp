@@ -248,6 +248,14 @@ priv fn emit_cc_clang_identity_for_host(cc_path: str, target: str, purpose: bloo
     let resolved = cc_resolve_cpu_override_for_host(path, norm, cc_cpu_override(), host)
     let gnu2 = cc_tls_gnu2_supported_version(version)
     let base_flags = emit_cc_flags_with_opt(cc_target_flags_for_kind_resolved(purpose, norm, resolved, cc_lto_policy_with_raw(cc_path, path, norm, purpose, kind, knobs.lto), pgo, kind, gnu2), knobs.opt)
+    // On RV32 size builds (`-Os`/`-Oz`), enable libgcc prologue/epilogue outliners unless the
+    // caller explicitly opted in or out via `BLOOD_CPU`.
+    if target_info is .Some(pt) && pt.arch() is compiler.TargetArch.Riscv32
+        && (knobs.opt is .Some(.Os) || knobs.opt is .Some(.Oz))
+        && !base_flags.contains("-msave-restore") && !base_flags.contains("-mno-save-restore")
+    {
+        base_flags.push("-msave-restore")
+    }
     let sysroot: Option<str> = if target_info is .Some(pt) && pt.is_android() {
         blood.drive_core.android_ndk_sysroot_for(path)
     } else {

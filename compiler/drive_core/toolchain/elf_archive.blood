@@ -173,17 +173,23 @@ priv fn elf_staticlib_needs_lto_prelink(plan: LinkPlan) -> bool {
     !(plan.knobs.lto is LtoMode.Off)
 }
 
-/// Arguments to `ld.lld` for lowering LTO bitcode objects in `rsp` into one native PIC ELF
-/// relocatable object at `out`. Passes `-mllvm -relocation-model=pic` because Blood compiles ELF
+/// Arguments to `ld.lld` for lowering LTO bitcode objects in `rsp` into one native ELF relocatable
+/// object at `out`. Linux builds pass `-mllvm -relocation-model=pic` because Blood compiles ELF
 /// `.ll` inputs via `-x ir -fPIC` without emitting a `PIC Level` module flag, and `ld.lld -r`
 /// leaves `isPic` false (which would otherwise emit non-PIC `R_X86_64_32`/`32S` and local-exec
-/// `TPOFF32` relocations that fail PIE and shared-library links).
+/// `TPOFF32` relocations that fail PIE and shared-library links). ESP-IDF compiles with `-fno-pic`,
+/// so its LTO prelink uses `-relocation-model=static`, forwards the RV32 `-target-abi`, and wraps
+/// `ESP_WRAP_ARGS` just like the non-LTO prelink path.
 priv fn elf_staticlib_lto_prelink_argv(plan: LinkPlan, rsp: str, out: str) -> Vec<str> {
     let argv: Vec<str> = ["--rsp-quoting=posix", "-r"]
     let opt_flag = opt_level_lld_flag(plan.knobs.opt ?? OptLevel.O3)
     argv.push("--lto${opt_flag}")
     argv.push("-mllvm")
-    argv.push("-relocation-model=pic")
+    if plan.target.is_esp_idf() {
+        argv.push("-relocation-model=static")
+    } else {
+        argv.push("-relocation-model=pic")
+    }
     if plan.knobs.lto is LtoMode.Thin {
         if plan.knobs.thinlto_jobs is Option.Some(n) && n > 0u64 {
             let capped = if n > THINLTO_MAX_JOBS { THINLTO_MAX_JOBS } else { n }
@@ -199,6 +205,20 @@ priv fn elf_staticlib_lto_prelink_argv(plan: LinkPlan, rsp: str, out: str) -> Ve
     if feats != "" {
         argv.push("-mllvm")
         argv.push("-mattr=$feats")
+    }
+    match plan.target.llvm_target() {
+        compiler.LlvmTarget.Riscv32Esp32C3 => {
+            argv.push("-mllvm")
+            argv.push("-target-abi=ilp32")
+        }
+        compiler.LlvmTarget.Riscv32Esp32P4 => {
+            argv.push("-mllvm")
+            argv.push("-target-abi=ilp32f")
+        }
+        _ => ()
+    }
+    if plan.target.is_esp_idf() {
+        for w in ESP_WRAP_ARGS { argv.push(w.clone()) }
     }
     argv.push("@$rsp")
     argv.push("-o")

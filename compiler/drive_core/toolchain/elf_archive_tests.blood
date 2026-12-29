@@ -110,6 +110,24 @@ test "elf staticlib: target predicates, tool selection policy, keep list and arg
     assert elf_staticlib_lto_prelink_argv(thin_oz, "r.rsp", "prelink.o") == [
         "--rsp-quoting=posix", "-r", "--lto-O2", "-mllvm", "-relocation-model=pic", "@r.rsp", "-o", "prelink.o",
     ]
+    // ESP-IDF LTO prelink uses static relocation model, RV32 target-abi, and ESP wrap hooks.
+    let esp_p4_lto = LinkPlan {
+        objects: ["a.o"],
+        out_path: "liba.a",
+        purpose: EmitPurpose.Release,
+        target: ESP32P4,
+        kind: LinkKind.StaticLib,
+        knobs: LinkKnobs { lto: LtoMode.Thin, opt: .Some(OptLevel.Os) },
+        lto_cpu: "generic-rv32",
+        lto_features: "+m,+a,+f,+c,+zicsr,+zifencei,+save-restore",
+    }
+    assert elf_staticlib_lto_prelink_argv(esp_p4_lto, "r.rsp", "prelink.o") == [
+        "--rsp-quoting=posix", "-r", "--lto-O2", "-mllvm", "-relocation-model=static",
+        "-mllvm", "-mcpu=generic-rv32", "-mllvm", "-mattr=+m,+a,+f,+c,+zicsr,+zifencei,+save-restore",
+        "-mllvm", "-target-abi=ilp32f",
+        "--wrap=malloc", "--wrap=calloc", "--wrap=realloc", "--wrap=__emutls_get_address",
+        "@r.rsp", "-o", "prelink.o",
+    ]
     assert elf_staticlib_localize_argv("k.list", "raw.o", "loc.o") == ["--keep-global-symbols=k.list", "raw.o", "loc.o"]
     assert elf_staticlib_localize_argv("k.list", "@raw.o", "-loc.o") == ["--keep-global-symbols=k.list", "./@raw.o", "./-loc.o"]
     let red = elf_staticlib_redefine_argv("liba", "loc.o", "prelink.o")
