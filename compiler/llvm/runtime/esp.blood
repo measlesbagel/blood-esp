@@ -20,11 +20,19 @@ pub fn push_esp_alloc_wrappers(mut out: str, link: str) {
         ("none", ["ret ptr null"]),
     ])
     // `null` leaves `old` as it was, as `realloc` promises, so the block is copied rather than handed
-    // to the heap's own `realloc`, whose result may no longer be aligned.
+    // to the heap's own `realloc`, whose result may no longer be aligned. Short-circuit `n == 0`
+    // (`free` + `null`) and already-16-byte-aligned in-place shrinks (`n <= had`) to avoid 2x peak RAM.
     push_ir_fn(mut out, "define ${link}ptr @__wrap_realloc(ptr %old, i32 %n) #0", [
-        ("entry", ["%p = call ptr @__wrap_malloc(i32 %n)", "%fail = icmp eq ptr %p, null", "%fresh = icmp eq ptr %old, null", "%done = or i1 %fail, %fresh", "br i1 %done, label %out, label %copy"]),
-        ("copy", ["%had = call i32 @heap_caps_get_allocated_size(ptr %old)", "%less = icmp ult i32 %had, %n", "%keep = select i1 %less, i32 %had, i32 %n", "call void @llvm.memcpy.p0.p0.i32(ptr align 16 %p, ptr align 4 %old, i32 %keep, i1 false)", "call void @free(ptr %old)", "br label %out"]),
-        ("out", ["ret ptr %p"]),
+        ("entry", ["%is_zero = icmp eq i32 %n, 0", "br i1 %is_zero, label %free_ret, label %check_old"]),
+        ("free_ret", ["%old_nz = icmp ne ptr %old, null", "br i1 %old_nz, label %do_free, label %ret_null"]),
+        ("do_free", ["call void @free(ptr %old)", "br label %ret_null"]),
+        ("ret_null", ["ret ptr null"]),
+        ("check_old", ["%fresh = icmp eq ptr %old, null", "br i1 %fresh, label %alloc_fresh, label %check_fit"]),
+        ("alloc_fresh", ["%pf = call ptr @__wrap_malloc(i32 %n)", "ret ptr %pf"]),
+        ("check_fit", ["%had = call i32 @heap_caps_get_allocated_size(ptr %old)", "%oi = ptrtoint ptr %old to i32", "%mis = and i32 %oi, 15", "%aligned = icmp eq i32 %mis, 0", "%fits = icmp ule i32 %n, %had", "%reuse = and i1 %aligned, %fits", "br i1 %reuse, label %keep_old, label %grow"]),
+        ("keep_old", ["ret ptr %old"]),
+        ("grow", ["%p = call ptr @__wrap_malloc(i32 %n)", "%fail = icmp eq ptr %p, null", "br i1 %fail, label %ret_null, label %copy"]),
+        ("copy", ["%less = icmp ult i32 %had, %n", "%keep = select i1 %less, i32 %had, i32 %n", "call void @llvm.memcpy.p0.p0.i32(ptr align 16 %p, ptr align 4 %old, i32 %keep, i1 false)", "call void @free(ptr %old)", "ret ptr %p"]),
     ])
 }
 

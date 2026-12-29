@@ -117,6 +117,77 @@ priv fn push_static_slice(mut s: str, table: view str, from: u64, to: u64) {
     s.push(d)
 }
 
+/// Compact decimal writer for RTOS targets: uses 32-bit hardware division for all values
+/// `<= u32.MAX` and splits `> u32.MAX` by `1_000_000_000u64` into exact 9-digit 32-bit chunks,
+/// eliminating 64-bit SWAR/SIMD code bloat and `__udivdi3` on 32-bit inputs. Returns the logical
+/// end (`at + dlen`), writing only the prefix that fits in `out[at..out.len]`.
+@inline(never)
+@overflow(wrap)
+priv fn write_decimal_rtos(mut out: [u8], at: u64, x: u64) -> u64 {
+    let tmp: [u8; 20] = [0u8; 20];
+    let p: u64 = 20u64;
+    let rem64: u64 = x;
+    while rem64 > 0xFFFF_FFFFu64 {
+        let q64: u64 = rem64 / 1000000000u64;
+        let c: u32 = (rem64 - q64 * 1000000000u64).to_u32();
+        for _ in 0u64..4u64 {
+            let cq: u32 = c / 100u32;
+            let cr: u64 = ((c - cq * 100u32) << 1u32).to_u64();
+            p -= 2u64;
+            tmp[p] = DEC_PAIRS[cr];
+            tmp[p + 1u64] = DEC_PAIRS[cr + 1u64];
+            c = cq;
+        };
+        p -= 1u64;
+        tmp[p] = 48u8 + c.to_u8();
+        rem64 = q64;
+    };
+    let v: u32 = rem64.to_u32();
+    while v >= 100u32 {
+        let q: u32 = v / 100u32;
+        let r: u64 = ((v - q * 100u32) << 1u32).to_u64();
+        p -= 2u64;
+        tmp[p] = DEC_PAIRS[r];
+        tmp[p + 1u64] = DEC_PAIRS[r + 1u64];
+        v = q;
+    };
+    if v >= 10u32 {
+        let r: u64 = (v << 1u32).to_u64();
+        p -= 2u64;
+        tmp[p] = DEC_PAIRS[r];
+        tmp[p + 1u64] = DEC_PAIRS[r + 1u64];
+    } else {
+        p -= 1u64;
+        tmp[p] = 48u8 + v.to_u8();
+    };
+    let dlen: u64 = 20u64 - p;
+    if at < out.len {
+        let avail: u64 = out.len - at;
+        let copy: u64 = if dlen < avail { dlen } else { avail };
+        let k: u64 = 0u64;
+        while k < copy {
+            out[at + k] = tmp[p + k];
+            k += 1u64;
+        };
+    };
+    at + dlen
+}
+
+/// Compact signed decimal writer for RTOS targets sharing [[write_decimal_rtos]].
+@inline(never)
+@overflow(wrap)
+priv fn write_i64_rtos(mut out: [u8], at: u64, x: i64) -> u64 {
+    if x < 0i64 {
+        let mag: u64 = std.i64.unsigned_abs(x);
+        if at < out.len {
+            out[at] = 45u8;
+        };
+        write_decimal_rtos(mut out, at + 1u64, mag)
+    } else {
+        write_decimal_rtos(mut out, at, x.to_u64())
+    }
+}
+
 /// Appends `x >= 100` in decimal with zero Arena or heap allocation: `>= 10^16` writes all 20
 /// digits via 8-lane SIMD SWAR ([[swar_write_20]]) into a stack `[u8; 32]` buffer and slices off the
 /// leading zeros; `< 10^16` packs into a stack `[u8; 16]` ([[swar_digits_16]] at `>= 10^8`, one
@@ -124,6 +195,12 @@ priv fn push_static_slice(mut s: str, table: view str, from: u64, to: u64) {
 /// force-inlined into every shard that formats an integer.
 @overflow(wrap)
 priv fn push_u64_large(mut s: str, x: u64) {
+    if std.os.rtos() {
+        let tmp: [u8; 20] = [0u8; 20];
+        let n: u64 = write_decimal_rtos(mut tmp, 0u64, x);
+        s.push(raw_str_view(tmp[0u64..n]));
+        return
+    };
     if x >= 10000000000000000u64 {
         let buf: [u8; 32] = [0u8; 32]
         let hi4_ascii: u32 = swar_write_20(mut buf, x)
@@ -458,6 +535,9 @@ priv fn write_i64_fit21(mut out: [u8], at: u64, x: i64) -> u64
 @inline
 @overflow(wrap)
 pub fn std.text.write_decimal(mut out: [u8], at: u64, x: u64) -> u64 {
+    if std.os.rtos() {
+        return write_decimal_rtos(mut out, at, x)
+    };
     if at <= out.len && out.len - at >= 20u64 {
         return write_decimal_fit20(mut out, at, x, false)
     };
@@ -487,6 +567,9 @@ pub fn std.text.write_decimal(mut out: [u8], at: u64, x: u64) -> u64 {
 @inline
 @overflow(wrap)
 pub fn std.text.write_i64(mut out: [u8], at: u64, x: i64) -> u64 {
+    if std.os.rtos() {
+        return write_i64_rtos(mut out, at, x)
+    };
     if x < 0 {
         let mag: u64 = std.i64.unsigned_abs(x);
         if at < out.len {
@@ -510,6 +593,12 @@ pub fn std.text.i64_len(x: i64) -> u64 {
 /// stack-buffered SSO paths with zero Arena or intermediate heap allocations.
 @overflow(wrap)
 pub fn std.text.push_i64(mut s: str, x: i64) {
+    if std.os.rtos() {
+        let tmp: [u8; 21] = [0u8; 21];
+        let n: u64 = write_i64_rtos(mut tmp, 0u64, x);
+        s.push(raw_str_view(tmp[0u64..n]));
+        return
+    };
     if x < 0 {
         let mag: u64 = std.i64.unsigned_abs(x);
         if mag >= 10000000000000000u64 {
@@ -722,15 +811,17 @@ priv fn find_quote_escape_small(bs: [u8], n: u64) -> u64 requires n <= 24u64 && 
 @overflow(wrap)
 priv fn find_quote_escape(bs: [u8], i0: u64, n: u64) -> u64 {
     let i: u64 = i0;
-    while i + 32u64 <= n {
-        let m: u32 = quote_mask32(std.simd.u8x32.load(bs, i));
-        if m != 0u32 { return i + m.to_u64().trailing_zeros() };
-        i += 32u64
-    };
-    if i + 16u64 <= n {
-        let m: u32 = quote_mask16(std.simd.u8x16.load(bs, i));
-        if m != 0u32 { return i + m.to_u64().trailing_zeros() };
-        i += 16u64
+    if !std.os.rtos() {
+        while i + 32u64 <= n {
+            let m: u32 = quote_mask32(std.simd.u8x32.load(bs, i));
+            if m != 0u32 { return i + m.to_u64().trailing_zeros() };
+            i += 32u64
+        };
+        if i + 16u64 <= n {
+            let m: u32 = quote_mask16(std.simd.u8x16.load(bs, i));
+            if m != 0u32 { return i + m.to_u64().trailing_zeros() };
+            i += 16u64
+        };
     };
     if i + 8u64 <= n {
         let m: u64 = quote_mask8(std.bytes.load_u64_le(bs, i));
@@ -868,7 +959,7 @@ pub fn std.text.fmt_quoted(x: str) -> str {
         if find_quote_escape(bs, 0u64, n) == n {
             let tmp: [u8; 64] = [34u8; 64];
             let i: u64 = 0u64;
-            while i + 16u64 <= n {
+            while !std.os.rtos() && i + 16u64 <= n {
                 std.simd.u8x16.store(std.simd.u8x16.load(bs, i), mut tmp, i + 1u64);
                 i += 16u64
             };

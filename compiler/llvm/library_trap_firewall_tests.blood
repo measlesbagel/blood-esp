@@ -621,6 +621,9 @@ test "the ESP-IDF runtime is the native one over newlib, with an aligned heap" {
         for f in ["@_longjmp(", "@sigaction(", "@mmap(", "@llvm.wasm.", "@__blood_wasm_alloc("] { assert !ir.contains(f) }
         for f in ["@blood_last_trap_code()", "@blood_last_trap_msg()", "@__wrap_malloc(i32 %n)", "@__wrap_calloc(i32 %count, i32 %size)", "@__wrap_realloc(ptr %old, i32 %n)", "@__multi3("] { assert ir.contains(f) }
         assert ir.contains("call i32 @posix_memalign(ptr %slot, i32 16, i32 %n)")
+        assert ir.contains("%is_zero = icmp eq i32 %n, 0")
+        assert ir.contains("%reuse = and i1 %aligned, %fits")
+        assert ir.contains("br i1 %reuse, label %keep_old, label %grow")
         let xtensa = target is LlvmTarget.XtensaEsp32S3
         let p4 = target is LlvmTarget.Riscv32Esp32P4
         // All ESP-IDF targets use the runtime's own compact `__blood_setjmp`/`__blood_longjmp`.

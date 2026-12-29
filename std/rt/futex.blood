@@ -368,6 +368,8 @@ priv fn fallback_sleep_ns(ns: u64) {
     if std.os.target_os() == 2u8 {
         let ms: u32 = win_wait_chunk_ms(clamped);
         provide { WinKernelSys } { WinKernelSys.sleep_ms(ms) }
+    } else if std.os.rtos() {
+        pool_yield()
     } else if std.os.target_os() != 3u8 {
         let req: std.os.Timespec = std.os.Timespec { sec: 0i64, nsec: clamped.to_i64() };
         let rem: std.os.Timespec = std.os.Timespec { sec: 0i64, nsec: 0i64 };

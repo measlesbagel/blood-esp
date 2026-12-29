@@ -442,3 +442,51 @@ test "push_u64_pad_start zero-pad, short UTF-8 pad, and quoted SWAR/chunk bounda
         assert pq.len() >= 10u64 && pq.byte(0u64) == 34u8 && pq.byte(pq.len() - 1u64) == 34u8
     }
 }
+
+namespace std;
+
+test "write_decimal_rtos and write_i64_rtos match write_decimal and write_i64 across 32/64-bit boundaries and truncation" {
+    let uvals: [u64; 18] = [
+        0u64, 1u64, 9u64, 10u64, 99u64, 100u64, 9999u64, 99999999u64, 100000000u64,
+        999999999u64, 1000000000u64, 4294967295u64, 4294967296u64,
+        999999999999u64, 1000000000000u64, 9999999999999999u64,
+        10000000000000000u64, 18446744073709551615u64,
+    ]
+    provide { Arena } {
+        for i in 0u64..18u64 {
+            let x: u64 = uvals[i]
+            let dlen: u64 = std.text.decimal_len(x)
+            for cap_off in 0u64..(dlen + 3u64) {
+                let cap: u64 = 2u64 + cap_off
+                let a: [u8] = std.slice.new<u8>(cap, 0xAAu8)
+                let b: [u8] = std.slice.new<u8>(cap, 0xAAu8)
+                let ea: u64 = std.text.write_decimal(mut a, 2u64, x)
+                let eb: u64 = write_decimal_rtos(mut b, 2u64, x)
+                assert ea == eb && eb == 2u64 + dlen
+                for j in 0u64..cap { assert a[j] == b[j] }
+            }
+        }
+        let ivals: [i64; 10] = [
+            0i64, 1i64, 0i64 - 1i64, 0i64 - 9i64, 0i64 - 10i64, 0i64 - 99i64,
+            0i64 - 4294967295i64, 0i64 - 4294967296i64, 9223372036854775807i64,
+            0i64 - 9223372036854775807i64 - 1i64,
+        ]
+        for i in 0u64..10u64 {
+            let v: i64 = ivals[i]
+            let ilen: u64 = std.text.i64_len(v)
+            for cap_off in 0u64..(ilen + 3u64) {
+                let cap: u64 = 1u64 + cap_off
+                let a: [u8] = std.slice.new<u8>(cap, 0x55u8)
+                let b: [u8] = std.slice.new<u8>(cap, 0x55u8)
+                let ea: u64 = std.text.write_i64(mut a, 1u64, v)
+                let eb: u64 = write_i64_rtos(mut b, 1u64, v)
+                assert ea == eb && eb == 1u64 + ilen
+                for j in 0u64..cap { assert a[j] == b[j] }
+            }
+        }
+        let tiny: [u8] = std.slice.new<u8>(2u64, 0x77u8)
+        assert write_decimal_rtos(mut tiny, 5u64, 4294967296u64) == 15u64
+        assert write_i64_rtos(mut tiny, 5u64, 0i64 - 4294967296i64) == 16u64
+        assert tiny[0] == 0x77u8 && tiny[1] == 0x77u8
+    }
+}
