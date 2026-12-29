@@ -1,4 +1,4 @@
-/// Tests for `target_profile.blood`: all 18 `TARGET_PROFILES` rows and their pinned answers, the
+/// Tests for `target_profile.blood`: all 21 `TARGET_PROFILES` rows and their pinned answers, the
 /// ten Apple arm64 destinations' SDK/triple/floor facts, unified triple parsing (versioned and unversioned Apple
 /// spellings), `CAbi`, `ObjFormat`, `BlameSection`, `ErrnoKind`, artifact extensions, and
 /// `bind.Pack` roundtrip.
@@ -14,9 +14,9 @@ priv fn tp_pack_roundtrip(p: TargetProfile) -> TargetProfile fails { std.Malform
     out
 }
 
-test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjFormat, ErrnoKind, and artifact extensions" {
-    assert TARGET_PROFILES.len == 18
-    for i in 0..18 {
+test "all 21 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjFormat, ErrnoKind, and artifact extensions" {
+    assert TARGET_PROFILES.len == 21
+    for i in 0..21 {
         let p = TARGET_PROFILES[i]
         assert target_profile(p.target) == p
         assert target_from_name_or_triple(p.spelling()) == .Some(TargetSpec.from_llvm(p.target))
@@ -26,6 +26,9 @@ test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
         assert target_is_wasm(p.target) == (p.obj_format is ObjFormat.Wasm)
         assert target_is_freestanding(p.target) == p.is_freestanding()
         assert p.is_freestanding() == (p.target is LlvmTarget.Wasm32Unknown)
+        assert target_is_esp_idf(p.target) == p.is_esp_idf() && p.is_esp_idf() == (p.arch is TargetArch.Riscv32 | TargetArch.Xtensa)
+        assert target_has_process(p.target) == p.has_process() && p.has_process() == !(p.is_wasm() || p.is_esp_idf())
+        assert (esp_isa_flags(p.target).len() > 0) == p.is_esp_idf()
         assert target_ptr_width(p.target) == p.ptr_width
         assert target_stores_le(p.target) == (p.endian is Endian.Little)
         assert target_blame_section(p.target) == p.blame_section_name()
@@ -36,7 +39,7 @@ test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
         assert p.spelling().len > 0u64
         assert p.triple().len > 0u64
         assert tp_pack_roundtrip(p)? == p
-        for j in (i + 1)..18 {
+        for j in (i + 1)..21 {
             let q = TARGET_PROFILES[j]
             assert p.target != q.target
             assert p.spelling() != q.spelling()
@@ -121,10 +124,11 @@ test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
 priv const LAYOUT_APPLE_ARM64: str = "e-m:o-i64:64-i128:128-n32:64-S128"
 priv const LAYOUT_ELF_ARM64: str = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
 priv const LAYOUT_WASM32: str = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
+priv const LAYOUT_ESP_RISCV32: str = "e-m:e-p:32:32-i64:64-n32-S128"
 
 /// Every target's OS tag, default environment, `is_windows`, `is_coff`, C `long` and `off_t` bits,
 /// and data layout, spelled out so no derived rule can move one silently.
-priv const PINNED_TARGET_PROFILES: [(LlvmTarget, u8, ParsedEnv, bool, bool, u64, u64, str); 18] = [
+priv const PINNED_TARGET_PROFILES: [(LlvmTarget, u8, ParsedEnv, bool, bool, u64, u64, str); 21] = [
     (.Aarch64MacOs, 1, .Darwin, false, false, 64, 64, LAYOUT_APPLE_ARM64),
     (.X86_64MacOs, 1, .Darwin, false, false, 64, 64, "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"),
     (.X86_64Linux, 0, .Gnu, false, false, 64, 64, "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"),
@@ -143,6 +147,9 @@ priv const PINNED_TARGET_PROFILES: [(LlvmTarget, u8, ParsedEnv, bool, bool, u64,
     (.Aarch64Watchos, 1, .Darwin, false, false, 64, 64, LAYOUT_APPLE_ARM64),
     (.Aarch64WatchosSimulator, 1, .Darwin, false, false, 64, 64, LAYOUT_APPLE_ARM64),
     (.Aarch64Android, 0, .Android, false, false, 64, 64, LAYOUT_ELF_ARM64),
+    (.Riscv32Esp32C3, 3, .EspIdf, false, false, 32, 32, LAYOUT_ESP_RISCV32),
+    (.Riscv32Esp32P4, 3, .EspIdf, false, false, 32, 32, LAYOUT_ESP_RISCV32),
+    (.XtensaEsp32S3, 3, .EspIdf, false, false, 32, 32, "e-m:e-p:32:32-v1:8:8-i64:64-i128:128-n32"),
 ]
 
 @budget(max_heap_allocs: 0)
@@ -177,7 +184,7 @@ test "is_windows reads only the OS and is_coff only the object format" {
 }
 
 test "each OS accepts its default C environment and no other, except musl on Linux" {
-    let envs: [ParsedEnv; 6] = [.Darwin, .Gnu, .Msvc, .Wasm, .Musl, .Android]
+    let envs: [ParsedEnv; 7] = [.Darwin, .Gnu, .Msvc, .Wasm, .Musl, .Android, .EspIdf]
     for p in TARGET_PROFILES {
         for env in envs {
             let musl_linux = p.os is .Linux && env is .Musl
@@ -422,5 +429,29 @@ test "unified target_from_triple accepts versioned and unversioned Apple app tri
         "aarch64-linux-androidabc", "x86_64-linux-android28", "wasm32-linux-android28",
     ] {
         assert target_from_triple(bad) is Option.None
+    }
+}
+
+test "ESP-IDF rows pair each chip with its own triple, float ABI and ISA" {
+    let c3 = target_profile(LlvmTarget.Riscv32Esp32C3)
+    let p4 = target_profile(LlvmTarget.Riscv32Esp32P4)
+    assert c3.c_abi == CAbi.Ilp32 && p4.c_abi == CAbi.Ilp32f
+    assert esp_isa_flags(LlvmTarget.Riscv32Esp32C3) == ["-march=rv32imc_zicsr_zifencei", "-mabi=ilp32"]
+    assert esp_isa_flags(LlvmTarget.Riscv32Esp32P4) == ["-march=rv32imafc_zicsr_zifencei", "-mabi=ilp32f"]
+    let s3 = target_profile(LlvmTarget.XtensaEsp32S3)
+    assert s3.c_abi == CAbi.Xtensa && s3.arch == TargetArch.Xtensa
+    assert esp_isa_flags(LlvmTarget.XtensaEsp32S3) == ["-mcpu=esp32s3", "-Xclang", "-target-feature", "-Xclang", "-bool"]
+    for p in [c3, p4, s3] {
+        assert p.ptr_width == PtrWidth.B32 && c_abi_ptr(p.c_abi) == PtrWidth.B32
+        assert p.obj_format == ObjFormat.Elf && p.uses_comdat() && p.blame_section_name() == ""
+        assert p.os_tag() == 3u8 && p.errno_fn_name() == "__errno"
+        assert target_c_symbol_alias(p.target, "__errno_location") == Option.Some("__errno")
+        for kind in [CTargetIntKind.Long, CTargetIntKind.Size, CTargetIntKind.Nfds, CTargetIntKind.Off] {
+            assert c_target_int_bits(p.target, kind) == 32u64
+        }
+    }
+    // The bare architecture names no chip, so it cannot choose an ISA or a float ABI.
+    for bad in ["riscv32", "riscv32-unknown-elf", "riscv32-esp-elf", "riscv32-esp32p4-elf", "esp32", "xtensa", "xtensa-esp32-none-elf"] {
+        assert target_from_name_or_triple(bad) is Option.None
     }
 }

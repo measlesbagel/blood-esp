@@ -21,6 +21,10 @@ priv fn push_store_place(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut mem
                 fail BodyGap { reason: "non-borrow store into indirect borrowed pointer slot" }
             }
             SlotStorage.Ptr { name } => {
+                if word_range_slot_u32(fe.word_range, place.root) {
+                    push_ir_store(mut out, fe, "i32", word32_ssa(fe, src), name, 4)
+                    return
+                }
                 if !owns_buf(ctx.m, body_reg_ty(ctx.c, src), mut memo.abi) || ctx.c.ownership.slots[place.root.to_u64()].borrowed {
                     push_store(mut out, mut fe, ctx.c, ctx.m, mut memo, src, name)?
                     return
@@ -189,23 +193,35 @@ priv fn push_check_bounds(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut me
     invalidate_union_caps(mut out, fe, place)
     if place_is_whole_or_deref(place) {
         if fe.frame.slots[place.root.to_u64()] is SlotStorage.SsaSlice { ptr: _, len } {
-            let idx = reg_ssa(fe, index)
-            bounds_branch(mut out, mut fe, idx, len)
+            if loads_32_bit_lens(fe) && word_range_reg_u32(fe.word_range, index) && b32_len_range_for(ctx.m, mut memo.abi, ctx.c.f.slots[place.root.to_u64()].ty) is B32LenRange.Under2Pow32 {
+                bounds_branch_u32(mut out, mut fe, word32_ssa(fe, index), "${len}.w")
+            } else {
+                let idx = reg_ssa(fe, index)
+                bounds_branch(mut out, mut fe, idx, len)
+            }
             return
         }
     }
     let (ptr, ty, _) = walk_storage(mut out, mut fe, ctx.c, ctx.m, mut memo, place, false)?
-    let len: str = match ctx.m.types[ty.to_u64()] {
-        BirTypeNode.Array { elem: _, len } => ir_id("", len.to_u64())
+    match ctx.m.types[ty.to_u64()] {
+        BirTypeNode.Array { elem: _, len } => {
+            if loads_32_bit_lens(fe) && word_range_reg_u32(fe.word_range, index) {
+                bounds_branch_u32(mut out, mut fe, word32_ssa(fe, index), ir_id("", len.to_u64()))
+            } else {
+                bounds_branch(mut out, mut fe, reg_ssa(fe, index), ir_id("", len.to_u64()))
+            }
+        }
         BirTypeNode.Slice { elem: _ } | BirTypeNode.Buf { elem: _ } => {
             let n = fresh_tmp(mut fe)
             emit_slice_len_load(mut out, fe, ctx.m, mut memo.abi, ir_id("%cblp_", n), ir_id("%cbll_", n), ptr, ty)
-            ir_id("%cbll_", n)
+            if loads_32_bit_lens(fe) && word_range_reg_u32(fe.word_range, index) && b32_len_range_for(ctx.m, mut memo.abi, ty) is B32LenRange.Under2Pow32 {
+                bounds_branch_u32(mut out, mut fe, word32_ssa(fe, index), "%cbll_${n}.w")
+            } else {
+                bounds_branch(mut out, mut fe, reg_ssa(fe, index), ir_id("%cbll_", n))
+            }
         }
         _ => fail BodyGap { reason: "non-indexable place" }
     }
-    let idx = reg_ssa(fe, index)
-    bounds_branch(mut out, mut fe, idx, len)
 }
 
 /// Storage size and alignment of one `SwapPlaces` operand, honoring compact 32-bit C handle

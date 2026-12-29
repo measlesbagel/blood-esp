@@ -154,7 +154,7 @@ priv fn enc_hex_bulk(bytes: [u8], len: u64, mut dst: [u8], upper: bool) -> u64 {
 @overflow(wrap)
 priv fn enc_hex_into(bytes: [u8], len: u64, mut dst: [u8], case: std.enc.Case) {
     let upper: bool = case is std.enc.Case.Upper
-    let done: u64 = if len >= 16u64 { enc_hex_bulk(bytes, len, mut dst, upper) } else { 0u64 }
+    let done: u64 = if !std.os.rtos() && len >= 16u64 { enc_hex_bulk(bytes, len, mut dst, upper) } else { 0u64 }
     if done < len { enc_hex_scalar(bytes, done, len, mut dst, upper) }
 }
 
@@ -162,12 +162,12 @@ priv fn enc_hex_into(bytes: [u8], len: u64, mut dst: [u8], case: std.enc.Case) {
 @overflow(trap)
 priv fn enc_hex_write(bytes: [u8], len: u64, case: std.enc.Case, mut dst: [u8]) {
     if len <= (dst.len >> 1u64) {
-        if len == 32u64 && bytes.len >= 32u64 {
+        if !std.os.rtos() && len == 32u64 && bytes.len >= 32u64 {
             let lut: simd<u8, 32> = std.simd.u8x32.from_array(if case is std.enc.Case.Upper { HEX_LUT_UPPER } else { HEX_LUT_LOWER })
             let (o0, o1) = enc_hex_vec32(std.simd.u8x32.load(bytes, 0u64), lut)
             std.simd.u8x32.store(o0, mut dst, 0u64)
             std.simd.u8x32.store(o1, mut dst, 32u64)
-        } else if len == 16u64 && bytes.len >= 16u64 {
+        } else if !std.os.rtos() && len == 16u64 && bytes.len >= 16u64 {
             let lut16: simd<u8, 16> = std.simd.u8x16.from_array(if case is std.enc.Case.Upper { HEX_LUT_UPPER16 } else { HEX_LUT_LOWER16 })
             let (o0, o1) = enc_hex_vec16(std.simd.u8x16.load(bytes, 0u64), lut16)
             std.simd.u8x16.store(o0, mut dst, 0u64)
@@ -247,9 +247,13 @@ pub fn std.enc.hex_32(bytes: [u8; 32]) -> str {
     grow_u8(mut out, 0u64, 64u64)
     let dst: [u8] = out.slice_u8_mut(0u64, 64u64)
     if dst.len >= 64u64 {
-        let (o0, o1) = enc_hex_vec32(std.simd.u8x32.from_array(bytes), std.simd.u8x32.from_array(HEX_LUT_LOWER))
-        std.simd.u8x32.store(o0, mut dst, 0u64)
-        std.simd.u8x32.store(o1, mut dst, 32u64)
+        if std.os.rtos() {
+            enc_hex_scalar(bytes, 0u64, 32u64, mut dst, false)
+        } else {
+            let (o0, o1) = enc_hex_vec32(std.simd.u8x32.from_array(bytes), std.simd.u8x32.from_array(HEX_LUT_LOWER))
+            std.simd.u8x32.store(o0, mut dst, 0u64)
+            std.simd.u8x32.store(o1, mut dst, 32u64)
+        }
     }
     enc_into_str(out, 64u64)
 }
@@ -309,7 +313,7 @@ priv fn pack_hex_nibs32(n0: simd<u8, 32>, n1: simd<u8, 32>, mul: simd<u16, 16>) 
 /// `Malformed` errors leave output at/after the failing pair untouched.
 @overflow(wrap)
 priv fn hex_decode_bulk(sb: [u8], mut out: [u8], half: u64) -> u64 {
-    if sb.len < 32u64 { return 0u64 }
+    if std.os.rtos() || sb.len < 32u64 { return 0u64 }
     let c208: simd<u8, 32> = std.simd.u8x32.splat(208u8)
     let c32: simd<u8, 32> = std.simd.u8x32.splat(32u8)
     let c207: simd<u8, 32> = std.simd.u8x32.splat(207u8)

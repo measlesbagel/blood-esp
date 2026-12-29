@@ -369,6 +369,7 @@ pub fn std.bytes.ByteSet.contains(set: std.bytes.ByteSet, b: u8) -> bool {
 priv fn find_exact_lo(exact_lo: [u8; 16], bitmap: [u64; 4], data: [u8], from: u64, invert: bool) -> std.Option<u64>
     requires from <= data.len
 {
+    if std.os.rtos() { return find_bitmap_scalar(bitmap, data, from, invert) }
     let len: u64 = data.len
     let at: u64 = from
     if len - at >= 32u64 {
@@ -450,6 +451,7 @@ priv fn find_first_not_exact_lo(exact_lo: [u8; 16], bitmap: [u64; 4], data: [u8]
 priv fn find_nibble_lut(set: std.bytes.ByteSet, data: [u8], from: u64, invert: bool) -> Option<u64>
     requires from <= data.len
 {
+    if std.os.rtos() { return find_bitmap_scalar(set.bitmap, data, from, invert) }
     let len: u64 = data.len
     let at: u64 = from
     if len - at >= 32u64 {

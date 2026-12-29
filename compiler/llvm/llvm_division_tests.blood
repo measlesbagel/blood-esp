@@ -311,3 +311,14 @@ test "dominates_latches reuses DomScratch and dom_memo across non-identity block
     assert !dominates_latches(f, 2u64, [1u32], mut cache)
     assert cache.dom_memo.len() == 2u64
 }
+
+test "loop_divisions skips U64 reciprocal on PtrWidth.B32 while keeping U32 and B64" {
+    let x = div_fixture(.U64, .IntDivNonZero)
+    let blocks = [loop_block(successors(b.term), true) for b in x.f.blocks]
+    assert division_plan(loop_divisions(x.f, x.m, x.ops, blocks, PtrWidth.B64), 8) is .Guarded
+    assert division_plan(loop_divisions(x.f, x.m, x.ops, blocks, PtrWidth.B32), 8) is .Native
+
+    let y = div_fixture(.U32, .IntDivNonZero)
+    let yblocks = [loop_block(successors(b.term), true) for b in y.f.blocks]
+    assert division_plan(loop_divisions(y.f, y.m, y.ops, yblocks, PtrWidth.B32), 8) is .Guarded
+}

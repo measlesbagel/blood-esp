@@ -2031,3 +2031,15 @@ test "emit_scan_file_append routes locking through Fs.lock and maps lock errors"
         assert std.sys.Fs.read(path)? == expected
     }
 }
+
+test "emit_target_os_key_byte separates ESP-IDF RTOS targets from wasm32 in scan cache keys" {
+    let wasm = emit_target_os_key_byte("wasm32-unknown-unknown")
+    let wasi = emit_target_os_key_byte("wasm32-wasip1")
+    let p4 = emit_target_os_key_byte("riscv32-esp32p4-none-elf")
+    let c3 = emit_target_os_key_byte("riscv32-esp32c3-none-elf")
+    let s3 = emit_target_os_key_byte("xtensa-esp32s3-none-elf")
+    let linux = emit_target_os_key_byte("x86_64-unknown-linux-gnu")
+    assert wasm == 3u8 && wasi == 3u8
+    assert p4 == 131u8 && c3 == 131u8 && s3 == 131u8
+    assert p4 != wasm && p4 != linux && emit_target_os_key_byte("bogus-target") == 255u8
+}

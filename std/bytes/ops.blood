@@ -86,44 +86,46 @@ pub fn std.bytes.find_non_ascii(d: [u8], from: u64, to: u64) -> u64 requires fro
     let sub: [u8] = d[from..to];
     let at: u64 = 0u64;
     if sub.len == n {
-        if n >= 256u64 {
-            let limit256: u64 = n - 256u64;
-            while at <= limit256 {
-                let v0: simd<u8, 32> = std.simd.u8x32.load(sub, at) | std.simd.u8x32.load(sub, at + 32u64);
-                let v1: simd<u8, 32> = std.simd.u8x32.load(sub, at + 64u64) | std.simd.u8x32.load(sub, at + 96u64);
-                let v2: simd<u8, 32> = std.simd.u8x32.load(sub, at + 128u64) | std.simd.u8x32.load(sub, at + 160u64);
-                let v3: simd<u8, 32> = std.simd.u8x32.load(sub, at + 192u64) | std.simd.u8x32.load(sub, at + 224u64);
-                let hi: simd<u8, 32> = (v0 | v1) | (v2 | v3);
-                if (hi >= 128u8).bitmask() != 0u32 { break };
-                at += 256u64;
+        if !std.os.rtos() {
+            if n >= 256u64 {
+                let limit256: u64 = n - 256u64;
+                while at <= limit256 {
+                    let v0: simd<u8, 32> = std.simd.u8x32.load(sub, at) | std.simd.u8x32.load(sub, at + 32u64);
+                    let v1: simd<u8, 32> = std.simd.u8x32.load(sub, at + 64u64) | std.simd.u8x32.load(sub, at + 96u64);
+                    let v2: simd<u8, 32> = std.simd.u8x32.load(sub, at + 128u64) | std.simd.u8x32.load(sub, at + 160u64);
+                    let v3: simd<u8, 32> = std.simd.u8x32.load(sub, at + 192u64) | std.simd.u8x32.load(sub, at + 224u64);
+                    let hi: simd<u8, 32> = (v0 | v1) | (v2 | v3);
+                    if (hi >= 128u8).bitmask() != 0u32 { break };
+                    at += 256u64;
+                };
+                if at == n { return to };
             };
-            if at == n { return to };
-        };
-        if n >= 64u64 {
-            let limit64: u64 = n - 64u64;
-            while at <= limit64 {
-                let m0: u32 = (std.simd.u8x32.load(sub, at) >= 128u8).bitmask();
-                let m1: u32 = (std.simd.u8x32.load(sub, at + 32u64) >= 128u8).bitmask();
-                let m: u64 = m0.to_u64() | (m1.to_u64() << 32u64);
-                if m != 0u64 { return from + at + m.trailing_zeros() };
-                at += 64u64;
+            if n >= 64u64 {
+                let limit64: u64 = n - 64u64;
+                while at <= limit64 {
+                    let m0: u32 = (std.simd.u8x32.load(sub, at) >= 128u8).bitmask();
+                    let m1: u32 = (std.simd.u8x32.load(sub, at + 32u64) >= 128u8).bitmask();
+                    let m: u64 = m0.to_u64() | (m1.to_u64() << 32u64);
+                    if m != 0u64 { return from + at + m.trailing_zeros() };
+                    at += 64u64;
+                };
+                if at == n { return to };
             };
-            if at == n { return to };
-        };
-        if n >= 32u64 && at <= n - 32u64 {
-            let m: u32 = (std.simd.u8x32.load(sub, at) >= 128u8).bitmask();
-            if m != 0u32 { return from + at + m.trailing_zeros().to_u64() };
-            at += 32u64;
-        };
-        if n >= 16u64 && at <= n - 16u64 {
-            let m: u32 = (std.simd.u8x16.load(sub, at) >= 128u8).bitmask();
-            if m != 0u32 { return from + at + m.trailing_zeros().to_u64() };
-            at += 16u64;
-        };
-        if n >= 8u64 && at <= n - 8u64 {
-            let h: u64 = std.bytes.load_u64_le(sub, at) & 0x8080_8080_8080_8080u64;
-            if h != 0u64 { return from + at + (h.trailing_zeros() >> 3u64) };
-            at += 8u64;
+            if n >= 32u64 && at <= n - 32u64 {
+                let m: u32 = (std.simd.u8x32.load(sub, at) >= 128u8).bitmask();
+                if m != 0u32 { return from + at + m.trailing_zeros().to_u64() };
+                at += 32u64;
+            };
+            if n >= 16u64 && at <= n - 16u64 {
+                let m: u32 = (std.simd.u8x16.load(sub, at) >= 128u8).bitmask();
+                if m != 0u32 { return from + at + m.trailing_zeros().to_u64() };
+                at += 16u64;
+            };
+            if n >= 8u64 && at <= n - 8u64 {
+                let h: u64 = std.bytes.load_u64_le(sub, at) & 0x8080_8080_8080_8080u64;
+                if h != 0u64 { return from + at + (h.trailing_zeros() >> 3u64) };
+                at += 8u64;
+            };
         };
         while at < n && sub[at] < 128u8 { at += 1u64; };
     };
@@ -580,7 +582,7 @@ priv fn find_simd_prefix(buf: [u8], from: u64, mid_to: u64, a: u8, b: u8, c: u8)
 @overflow(wrap)
 pub fn std.bytes.find_byte(buf: [u8], from: u64, to: u64, needle: u8) -> u64 requires from <= to && to <= buf.len ensures { r => r >= from && r <= to } {
     let rem: u64 = to - from;
-    if rem < 16u64 {
+    if std.os.rtos() || rem < 16u64 {
         find_byte_near(buf, from, to, needle)
     } else if rem < 32u64 {
         let b0: u32 = match16_any(std.simd.u8x16.load(buf, from), needle, needle, needle).bitmask();
@@ -631,6 +633,15 @@ priv fn find_byte_wide(buf: [u8], from: u64, to: u64, needle: u8) -> u64 require
 @inline
 @overflow(wrap)
 pub fn std.bytes.find_byte2(buf: [u8], from: u64, to: u64, a: u8, b: u8) -> u64 requires from <= to && to <= buf.len ensures { r => r >= from && r <= to } {
+    if std.os.rtos() {
+        let i: u64 = from;
+        while i < to {
+            let ch: u8 = buf[i];
+            if ch == a || ch == b { return i };
+            i += 1u64;
+        };
+        return to
+    };
     let rem: u64 = to - from;
     if rem < 16u64 {
         find_byte2_near(buf, from, to, a, b)
@@ -647,6 +658,15 @@ pub fn std.bytes.find_byte2(buf: [u8], from: u64, to: u64, a: u8, b: u8) -> u64 
 @inline
 @overflow(wrap)
 pub fn std.bytes.find_byte3(buf: [u8], from: u64, to: u64, a: u8, b: u8, c: u8) -> u64 requires from <= to && to <= buf.len ensures { r => r >= from && r <= to } {
+    if std.os.rtos() {
+        let i: u64 = from;
+        while i < to {
+            let ch: u8 = buf[i];
+            if ch == a || ch == b || ch == c { return i };
+            i += 1u64;
+        };
+        return to
+    };
     let rem: u64 = to - from;
     if rem < 16u64 {
         find_byte3_near(buf, from, to, a, b, c)
@@ -836,7 +856,7 @@ priv fn find_far(sub: [u8], from: u64, a: u8, b: u8, c: u8) -> u64 {
     let n: u64 = sub.len;
     if from >= n { return n };
     let at: u64 = from;
-    if sub.len == n && n >= 16u64 {
+    if !std.os.rtos() && sub.len == n && n >= 16u64 {
         if n >= 256u64 {
             let lim256: u64 = n - 256u64;
             while at <= lim256 {

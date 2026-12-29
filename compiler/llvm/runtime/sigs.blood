@@ -328,7 +328,7 @@ priv const STACK_PROBE_APPLE_ARM64_ATTRS: str = " \"probe-stack\"=\"inline-asm\"
 
 /// Stack-probe and frame-size-warning attributes appended to `attributes #0` for `target`.
 /// Every native branch includes `"warn-stack-size"` derived from [[MAX_STACK_FRAME_BYTES]].
-/// - WebAssembly has no hardware guard page, so nothing is emitted.
+/// - WebAssembly and ESP-IDF tasks have no guard page to probe, so nothing is emitted.
 /// - COFF targets emit `"stack-probe-size"="4096"` (plus `"warn-stack-size"`), omitting
 ///   `"probe-stack"="inline-asm"` so LLVM emits its native COFF stack probe (`__chkstk`; LLVM 23
 ///   lowers `"probe-stack"="inline-asm"` on `x86_64-pc-windows-msvc` as a call to a literal
@@ -340,20 +340,33 @@ priv const STACK_PROBE_APPLE_ARM64_ATTRS: str = " \"probe-stack\"=\"inline-asm\"
 ///   16-byte SP rounding on non-entry `alloca`s under `inline-asm` probing. Upstream non-Windows
 ///   AArch64 inline probing requires LLVM 18+.
 pub fn unit_stack_probe_attrs(target: LlvmTarget) -> str {
-    if target_is_wasm(target) { "" }
+    if !target_has_process(target) { "" }
     else if target_is_coff(target) { STACK_PROBE_WIN_ATTRS }
     else if target_is_apple_arm64(target) { STACK_PROBE_APPLE_ARM64_ATTRS }
     else { STACK_PROBE_NATIVE_ATTRS }
 }
 
+/// Whether units for `t` keep no frame pointer.
+/// - Xtensa: LLVM's Xtensa backend cannot compile a call with stack arguments in a function that
+///   has one ("Cannot scavenge register"), and Xtensa's register windows give backtraces without it.
+/// - RISC-V 32 (ESP-IDF): omitting `s0`/`fp` frees a callee-saved GPR, enables 16-bit compressed
+///   `sp`-relative loads/stores (`c.lwsp`/`c.swsp`), shrinks frames, and matches ESP-IDF's own C
+///   compilation (ESP-IDF uses exception/DWARF unwinding, not POSIX signal-frame FP walks).
+pub fn unit_frame_pointer_none(t: LlvmTarget) -> bool {
+    match target_profile(t).arch {
+        TargetArch.Xtensa | TargetArch.Riscv32 => true
+        _ => false
+    }
+}
+
 /// `unit_attrs` with [[unit_stack_probe_attrs]] for `target` and optional `"target-cpu"` /
 /// `"target-features"` appended to `attributes #0`.
 /// Preserves `unit_attrs(u)` byte-for-byte when both fragments are empty (WebAssembly with empty `attrs`).
-pub fn unit_attrs_for(u: UnitUnwind, target: LlvmTarget, attrs: TargetCpuAttrs) -> str {
+pub fn unit_attrs_for(u: UnitUnwind, target: LlvmTarget, cpu: TargetCpuAttrs) -> str {
     let probe = unit_stack_probe_attrs(target)
-    let suffix = target_cpu_attr_suffix(attrs)
-    if probe == "" && suffix == "" { return unit_attrs(u) }
-    format_unit_attrs(u, "${probe}${suffix}")
+    let suffix = target_cpu_attr_suffix(cpu)
+    let attrs = if probe == "" && suffix == "" { unit_attrs(u) } else { format_unit_attrs(u, "${probe}${suffix}") }
+    if unit_frame_pointer_none(target) { std.text.replace(attrs, "\"frame-pointer\"=\"non-leaf\"", "\"frame-pointer\"=\"none\"") } else { attrs }
 }
 
 /// Target-specific `setjmp` / `longjmp` ABI facts (single source of truth):
@@ -361,6 +374,9 @@ pub fn unit_attrs_for(u: UnitUnwind, target: LlvmTarget, attrs: TargetCpuAttrs) 
 ///   `@llvm.frameaddress.p0(i32 0)` (256 B, align 16), restore via `@longjmp(ptr, i32)`.
 /// - `Aarch64Windows`: 2-arg `i32 @_setjmpex(ptr, ptr) returns_twice` with `@llvm.sponentry.p0()`
 ///   (192 B, align 8; MSVC `_JBLEN = 24` `u64`s), restore via `@longjmp(ptr, i32)`.
+/// - `XtensaEsp32S3`: the runtime's own pair ([[push_xtensa_setjmp]]), 1-arg like Unix (36 B, align 4).
+/// - `Riscv32Esp32C3` / `Riscv32Esp32P4`: the runtime's own compact pair ([[push_rv32_setjmp]]),
+///   56 B on `esp32c3` (`ilp32`) and 104 B on `esp32p4` (`ilp32f`), align 4.
 /// - `Aarch64Linux`: 1-arg `i32 @_setjmp(ptr) returns_twice` (320 B, align 16; covers glibc/musl
 ///   312 B `sizeof(jmp_buf)`), restore via `@_longjmp(ptr, i32)`.
 /// - Other Unix / Wasm: 1-arg `i32 @_setjmp(ptr) returns_twice` (256 B, align 16; covers Bionic
@@ -406,6 +422,29 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
             frame_call_ir: Option<str>.Some("call ptr @llvm.sponentry.p0()"),
             jmp_buf_bytes: 192,
             jmp_buf_align: 8,
+        }
+        LlvmTarget.XtensaEsp32S3 => TargetSetjmpAbi {
+            setjmp_sym: "__blood_setjmp",
+            longjmp_sym: "__blood_longjmp",
+            setjmp_decl: "declare i32 @__blood_setjmp(ptr) returns_twice nounwind",
+            longjmp_decl: "declare void @__blood_longjmp(ptr, i32) noreturn nounwind",
+            frame_intrinsic_sym: .None,
+            frame_intrinsic_decl: .None,
+            frame_call_ir: .None,
+            jmp_buf_bytes: 36,
+            jmp_buf_align: 4,
+        }
+        // Compact RV32 callee-saved `jmp_buf`: 14 GPRs (56 B) on `esp32c3`, plus `mstatus.FS` flag + 12 FPRs (112 B) on `esp32p4`.
+        LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 => TargetSetjmpAbi {
+            setjmp_sym: "__blood_setjmp",
+            longjmp_sym: "__blood_longjmp",
+            setjmp_decl: "declare i32 @__blood_setjmp(ptr) returns_twice nounwind",
+            longjmp_decl: "declare void @__blood_longjmp(ptr, i32) noreturn nounwind",
+            frame_intrinsic_sym: .None,
+            frame_intrinsic_decl: .None,
+            frame_call_ir: .None,
+            jmp_buf_bytes: if t is LlvmTarget.Riscv32Esp32P4 { 112 } else { 56 },
+            jmp_buf_align: 4,
         }
         // Exhaustive over `LlvmTarget` so a new target cannot silently inherit 256 B.
         LlvmTarget.Aarch64Linux
@@ -637,6 +676,8 @@ pub fn rt_sig(sym: str) -> Option<RtSig> {
 /// spills in front of a GOT-relative offset load. A library keeps the general model: a `dlopen`ed
 /// ELF `.so` with initial-exec TLS needs static TLS space the loader may not have left. COFF
 /// and Wasm stay plain `thread_local` (COFF has no initial-exec model, Wasm is single-threaded).
+/// ESP-IDF builds emulate thread-locals (`-femulated-tls`, [[push_esp_task_locals]]), so the model is
+/// not read there.
 pub fn rt_tls_model(mode: RtMode, target: LlvmTarget) -> str {
     if target_is_coff(target) || target_is_wasm(target) { return "thread_local" }
     match mode {

@@ -5164,3 +5164,25 @@ test "LaneOpKind.Bitcast emits aligned IR, skips redundant same-type casts, stay
         }
     }
 }
+
+test "riscv_is_rv_march and riscv_driver_feature_attrs parse RV32 ISA flags and save-restore" {
+    assert riscv_is_rv_march("-march=rv32imc_zicsr_zifencei")
+    assert riscv_is_rv_march("-march=rv32imafc_zicsr_zifencei")
+    assert riscv_is_rv_march("-march=RV32IMAC_Zba_Zbb_Zbs")
+    assert riscv_is_rv_march("-march=rv64gc")
+    assert !riscv_is_rv_march("-march=x86-64-v3")
+    assert !riscv_is_rv_march("-march=armv8-a")
+    assert !riscv_is_rv_march("-march=rv32")
+    assert !riscv_is_rv_march("-march=rv32i+foo")
+
+    let p4: Vec<str> = ["-O3", "-march=rv32imafc_zicsr_zifencei", "-mabi=ilp32f"]
+    assert riscv_driver_feature_attrs(p4.view_of()) == "+m,+a,+f,+c,+zicsr,+zifencei"
+    let c3_sr: Vec<str> = ["-Os", "-march=rv32imc_zicsr_zifencei", "-mabi=ilp32", "-msave-restore"]
+    assert riscv_driver_feature_attrs(c3_sr.view_of()) == "+m,+c,+zicsr,+zifencei,+save-restore"
+    let p4_nosr: Vec<str> = ["-Os", "-mcpu=esp32p4", "-mabi=ilp32f", "-msave-restore", "-mno-save-restore"]
+    assert riscv_driver_feature_attrs(p4_nosr.view_of()) == "-save-restore"
+    let ver: Vec<str> = ["-march=rv32imafc2p0_zicsr2p0_zifencei2p0"]
+    assert riscv_driver_feature_attrs(ver.view_of()) == "+m,+a,+f,+c,+zicsr,+zifencei"
+    let unsep: Vec<str> = ["-march=rv32imaczba"]
+    assert riscv_driver_feature_attrs(unsep.view_of()) == "+m,+a,+c,+zba"
+}

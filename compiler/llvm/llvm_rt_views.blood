@@ -439,22 +439,28 @@ priv fn emit_str_push_tail(mut out: str, mut fe: FnEmitter, n: u64, p: str, push
 /// drop calls on non-heap dying `str` operands, and keep `str_push_bytes` as the `!prof`-weighted slow path.
 pub fn push_rt_view(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, op: BirOp) fails { BodyGap } {
     match op {
-        BirOp.StrLen { dst, src } => if m.types[body_reg_ty(c, src).to_u64()] is BirTypeNode.View {
-            emit_ir2(mut out, fe, "  ~0 = extractvalue { ptr, i64 } ~1, 1\n", 0, reg_ssa(fe, dst), reg_ssa(fe, src))
-        } else {
-            let fwd_tmp: Option<u64> = match (fe.at, fe.frame.str_push_len) {
-                (Option.Some(pos), Option.Some(fwd)) if fwd.block == pos.block && fwd.index == pos.index && fwd.src == src => Option.Some(fwd.tmp)
-                _ => Option.None
+        BirOp.StrLen { dst, src } => {
+            let d = reg_ssa(fe, dst)
+            if m.types[body_reg_ty(c, src).to_u64()] is BirTypeNode.View {
+                emit_ir2(mut out, fe, "  ~0 = extractvalue { ptr, i64 } ~1, 1\n", 0, d, reg_ssa(fe, src))
+            } else {
+                let fwd_tmp: Option<u64> = match (fe.at, fe.frame.str_push_len) {
+                    (Option.Some(pos), Option.Some(fwd)) if fwd.block == pos.block && fwd.index == pos.index && fwd.src == src => Option.Some(fwd.tmp)
+                    _ => Option.None
+                }
+                match fwd_tmp {
+                    Option.Some(tmp) => {
+                        fe.frame.str_push_len = Option<ForwardedStrLen>.None
+                        push_select(mut out, fe, d, "i64", ir_id("%sp_outl_", tmp))
+                    }
+                    Option.None => {
+                        let s = rt_str_parts(mut out, mut fe, src)
+                        push_select(mut out, fe, d, "i64", s.len)
+                    }
+                }
             }
-            match fwd_tmp {
-                Option.Some(tmp) => {
-                    fe.frame.str_push_len = Option<ForwardedStrLen>.None
-                    push_select(mut out, fe, reg_ssa(fe, dst), "i64", ir_id("%sp_outl_", tmp))
-                }
-                Option.None => {
-                    let s = rt_str_parts(mut out, mut fe, src)
-                    push_select(mut out, fe, reg_ssa(fe, dst), "i64", s.len)
-                }
+            if word_range_reg_u32(fe.word_range, dst) {
+                inst_ir1(mut out, fe, "  ~0.w = trunc i64 ~0 to i32", d)
             }
         }
         BirOp.StrSlice { dst, src, start, end, bounds } => {

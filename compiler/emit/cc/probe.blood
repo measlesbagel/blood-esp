@@ -295,12 +295,51 @@ priv fn cc_x86_64_cpu_override_ok(ov: str) -> bool {
     cc_x86_64_cpu_name_ok(ov)
 }
 
+/// Whether `raw_cpu` names a known RV32 CPU compatible with `target`'s ABI (`ilp32f` on `esp32p4`,
+/// `ilp32` on `esp32c3`).
+priv fn cc_riscv32_cpu_name_ok(target: compiler.LlvmTarget, raw_cpu: str) -> bool {
+    if !cc_target_cpu_name_valid(raw_cpu) { return false }
+    match target {
+        compiler.LlvmTarget.Riscv32Esp32P4 => match raw_cpu {
+            "generic-rv32" | "esp32p4" | "esp32p4eco4" => true
+            _ => false
+        }
+        compiler.LlvmTarget.Riscv32Esp32C3 => match raw_cpu {
+            "generic-rv32" | "esp32c3" => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Whether `-march=rv32...` includes the single-precision `F` extension (or `G`) required by `ilp32f`.
+priv fn cc_riscv32_march_has_f(flag: str) -> bool {
+    let one: Vec<str> = [flag.clone()]
+    let attrs = compiler.riscv_driver_feature_attrs(one.view_of())
+    attrs.contains("+f")
+}
+
+/// Whether a trimmed non-empty `BLOOD_CPU` value targets RV32 (`-march=rv32...`, `-mcpu=<rv32>`,
+/// `-msave-restore`, `-mno-save-restore`, or a bare RV32 CPU name) compatible with `target`.
+priv fn cc_riscv32_cpu_override_ok(target: compiler.LlvmTarget, ov: str) -> bool {
+    if ov == "-msave-restore" || ov == "-mno-save-restore" { return true }
+    if ov.starts_with("-") {
+        if compiler.riscv_is_rv_march(ov) && ov.len() >= 11u64 && (ov.byte(9u64) == 51u8 && ov.byte(10u64) == 50u8) {
+            if target is compiler.LlvmTarget.Riscv32Esp32P4 && !cc_riscv32_march_has_f(ov) { return false }
+            return true
+        }
+        if ov.starts_with("-mcpu=") { return cc_riscv32_cpu_name_ok(target, ov[6u64..ov.len].clone()) }
+        return false
+    }
+    cc_riscv32_cpu_name_ok(target, ov)
+}
+
 /// Whether a trimmed `BLOOD_CPU` override applies when cross-compiling across CPU architectures:
 /// arch-neutral `"generic"` / `"none"`, a known WebAssembly target-feature flag
 /// (`emit_wasm_feature_attr`, e.g. `no-simd128` / `-mno-simd128`) on WebAssembly targets, or a
-/// concrete non-`native` CPU/architecture override belonging to `target`'s architecture (AArch64
-/// or x86-64). Ambient host CPU overrides for a different architecture and unrecognized triples
-/// fail closed (`false`) so host flags never leak across architectures.
+/// concrete non-`native` CPU/architecture override belonging to `target`'s architecture (AArch64,
+/// x86-64, or RV32). Ambient host CPU overrides for a different architecture and unrecognized
+/// triples fail closed (`false`) so host flags never leak across architectures.
 priv fn cc_cross_arch_cpu_override_ok(target: str, ov: str) -> bool {
     if ov == "" || cc_is_native_cpu_override(ov) { return false }
     if ov == "generic" || ov == "none" { return true }
@@ -311,6 +350,9 @@ priv fn cc_cross_arch_cpu_override_ok(target: str, ov: str) -> bool {
     match pt.arch() {
         compiler.TargetArch.Aarch64 => cc_arm64_cpu_override_ok(ov),
         compiler.TargetArch.X86_64 => cc_x86_64_cpu_override_ok(ov),
+        compiler.TargetArch.Riscv32 => cc_riscv32_cpu_override_ok(pt.llvm_target(), ov),
+        // Xtensa fixes the ISA via `-mcpu=esp32s3` ([[compiler.esp_isa_flags]]).
+        compiler.TargetArch.Xtensa => false,
         compiler.TargetArch.Wasm32 => emit_cc_cpu_flag_for(target, ov) is .Some(flag) && emit_wasm_feature_attr(flag) is .Some(_),
     }
 }
@@ -410,7 +452,7 @@ priv fn cc_probe_native_cpu(cc_path: str, host: blood.drive_core.Target) -> Opti
     let flag: str = match host.arch() {
         compiler.TargetArch.Aarch64 => "-mcpu=native",
         compiler.TargetArch.X86_64 => "-march=native",
-        compiler.TargetArch.Wasm32 => return Option<NativeCpuSpec>.None,
+        compiler.TargetArch.Wasm32 | compiler.TargetArch.Riscv32 | compiler.TargetArch.Xtensa => return Option<NativeCpuSpec>.None,
     }
     let out: Option<std.sys.Output> = provide { std.sys.SystemProcess } {
         try {
