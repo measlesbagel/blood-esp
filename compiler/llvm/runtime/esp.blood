@@ -78,6 +78,53 @@ pub fn push_xtensa_setjmp(mut out: str) {
     ] { out.push("module asm \"$line\"\n") }
 }
 
+/// `__blood_setjmp` and `__blood_longjmp`, the compact pair every guarded `@export` arms on
+/// RISC-V ESP-IDF targets (`esp32c3` / `esp32p4`).
+///
+/// newlib's `jmp_buf` reserves 304 bytes (16-byte aligned) to cover RV64/D layouts, inflating
+/// every guarded `@export` wrapper's stack frame on 32-bit MCUs. Saving only the RV32 ABI
+/// callee-saved registers (`ra`, `sp`, `s0`-`s11`, plus `fs0`-`fs11` on `ilp32f` targets) needs
+/// 56 bytes on `esp32c3` and 104 bytes on `esp32p4` (4-byte aligned), cutting 200-248 bytes of
+/// stack frame per wrapper and matching the C `longjmp(buf, 0) -> 1` contract branchlessly.
+pub fn push_rv32_setjmp(mut out: str, target: LlvmTarget) {
+    let has_fpu = target is LlvmTarget.Riscv32Esp32P4
+    for line in [
+        ".section .text.__blood_setjmp,\\22ax\\22,@progbits", ".balign 2", ".global __blood_setjmp",
+        ".type __blood_setjmp, @function", "__blood_setjmp:",
+        "sw ra, 0(a0)", "sw sp, 4(a0)", "sw s0, 8(a0)", "sw s1, 12(a0)",
+        "sw s2, 16(a0)", "sw s3, 20(a0)", "sw s4, 24(a0)", "sw s5, 28(a0)",
+        "sw s6, 32(a0)", "sw s7, 36(a0)", "sw s8, 40(a0)", "sw s9, 44(a0)",
+        "sw s10, 48(a0)", "sw s11, 52(a0)",
+    ] { out.push("module asm \"$line\"\n") }
+    if has_fpu {
+        for fl in [
+            "fsw fs0, 56(a0)", "fsw fs1, 60(a0)", "fsw fs2, 64(a0)", "fsw fs3, 68(a0)",
+            "fsw fs4, 72(a0)", "fsw fs5, 76(a0)", "fsw fs6, 80(a0)", "fsw fs7, 84(a0)",
+            "fsw fs8, 88(a0)", "fsw fs9, 92(a0)", "fsw fs10, 96(a0)", "fsw fs11, 100(a0)",
+        ] { out.push("module asm \"$fl\"\n") }
+    }
+    for tail in [
+        "li a0, 0", "ret", ".size __blood_setjmp, . - __blood_setjmp",
+        ".section .text.__blood_longjmp,\\22ax\\22,@progbits", ".balign 2", ".global __blood_longjmp",
+        ".type __blood_longjmp, @function", "__blood_longjmp:",
+        "lw ra, 0(a0)", "lw sp, 4(a0)", "lw s0, 8(a0)", "lw s1, 12(a0)",
+        "lw s2, 16(a0)", "lw s3, 20(a0)", "lw s4, 24(a0)", "lw s5, 28(a0)",
+        "lw s6, 32(a0)", "lw s7, 36(a0)", "lw s8, 40(a0)", "lw s9, 44(a0)",
+        "lw s10, 48(a0)", "lw s11, 52(a0)",
+    ] { out.push("module asm \"$tail\"\n") }
+    if has_fpu {
+        for fl in [
+            "flw fs0, 56(a0)", "flw fs1, 60(a0)", "flw fs2, 64(a0)", "flw fs3, 68(a0)",
+            "flw fs4, 72(a0)", "flw fs5, 76(a0)", "flw fs6, 80(a0)", "flw fs7, 84(a0)",
+            "flw fs8, 88(a0)", "flw fs9, 92(a0)", "flw fs10, 96(a0)", "flw fs11, 100(a0)",
+        ] { out.push("module asm \"$fl\"\n") }
+    }
+    for end in [
+        "seqz a0, a1", "add a0, a0, a1", "ret",
+        ".size __blood_longjmp, . - __blood_longjmp", ".text",
+    ] { out.push("module asm \"$end\"\n") }
+}
+
 /// `__emutls_get_address` for the thread-locals of an ESP-IDF archive, whose link sends its calls
 /// here (`--wrap`). Every guarded `@export` call reads several, and libgcc's version finds the task's
 /// table through ESP-IDF's `pthread_getspecific`, which masks interrupts and walks two lists.

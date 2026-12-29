@@ -490,7 +490,7 @@ pub fn ensure_in_trap_global(mut out: str) {
 priv fn longjmp_sym_for(mut out: str, target: LlvmTarget) -> str {
     let sj = target_setjmp_abi(target)
     let sym = "@${sj.longjmp_sym}"
-    if target_is_windows(target) || target_profile(target).arch is TargetArch.Xtensa {
+    if target_is_windows(target) || target_is_esp_idf(target) {
         ensure_rt_decl(mut out, sym, sj.longjmp_decl)
     }
     sym
@@ -498,7 +498,7 @@ priv fn longjmp_sym_for(mut out: str, target: LlvmTarget) -> str {
 
 /// Emit prerequisite declarations and the `define ... entry:` prologue shared by the native trap
 /// handlers (`@__blood_trap_overflow_among`, `@__blood_trap_common[_lib]`, `@__blood_trap_bounds`).
-/// Returns the `longjmp` symbol (`@longjmp` on Windows/RISC-V ESP-IDF, `@__blood_longjmp` on Xtensa, `@_longjmp` elsewhere).
+/// Returns the `longjmp` symbol (`@longjmp` on Windows, `@__blood_longjmp` on ESP-IDF, `@_longjmp` elsewhere).
 priv fn push_trap_handler_head(mut out: str, decl_link: str, fn_link: str, sig: str, mode: TrapBodyMode, target: LlvmTarget) -> str {
     let no_dprintf = target_lacks_dprintf(target)
     let pw = target_ptr_width(target)

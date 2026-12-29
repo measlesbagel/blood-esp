@@ -583,7 +583,7 @@ priv struct ExportStructPtr { priv def: u32, priv writable: bool, priv nullable:
 priv enum ExportSret { Direct, InMemory }
 
 @derive(Copy)
-priv enum ExportCallMode { Call, InvokeEh }
+priv enum ExportCallMode { Call, CallNoinline, InvokeEh }
 
 @derive(Copy)
 priv enum ExportEh { None, Frame, MaskOnly }
@@ -848,6 +848,7 @@ priv fn export_emit_call_and_ret(cx: ExportEmitCtx, mut e: Emit, mode: ExportCal
     let (call_kw, call_tail): (str, str) = match mode {
         ExportCallMode.InvokeEh => ("invoke", "\n          to label %eh_ok unwind label %eh_cleanup\neh_ok:\n")
         ExportCallMode.Call => ("call", "\n")
+        ExportCallMode.CallNoinline => ("call", " noinline\n")
     }
     let call_val: Option<str> = match abi.ret {
         RetAbi.Scalar { value: av } => {
@@ -1219,7 +1220,14 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
         if strip_blame { let _ = intern_anon_fn(mut e.traps, target) }
         st.call_args.push("ptr nonnull $blame_sym"); st.call_args.push("i32 -1")
     }
-    let call_mode: ExportCallMode = if eh is ExportEh.None { ExportCallMode.Call } else { ExportCallMode.InvokeEh }
+    // Do not inline a looping Blood body into a `setjmp` (`returns_twice`) wrapper: LLVM
+    // suppresses register coalescing in functions calling `returns_twice`, inflating stack spills.
+    let noinline_loop = firewall && !f.signal_safe && leaf_has_loop(f)
+    let call_mode: ExportCallMode = if eh is ExportEh.None {
+        if noinline_loop { ExportCallMode.CallNoinline } else { ExportCallMode.Call }
+    } else {
+        ExportCallMode.InvokeEh
+    }
     let ret_ssa = export_emit_call_and_ret(emit_cx, mut e, call_mode, mut t, mut st)?
     let ret_inst: str = match ret_ssa { Option.Some(v) => "ret $c_ret_raw $v", Option.None => "ret void" }
     // Bare runtime hooks stay unframed ([[bare_runtime_export_hook]]); a pool job body gets its

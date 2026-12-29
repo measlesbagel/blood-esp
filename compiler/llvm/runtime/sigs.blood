@@ -596,7 +596,8 @@ pub fn unit_attrs_for(u: UnitUnwind, target: LlvmTarget, cpu: TargetCpuAttrs) ->
 /// - `Aarch64Windows`: 2-arg `i32 @_setjmpex(ptr, ptr) returns_twice` with `@llvm.sponentry.p0()`
 ///   (192 B, align 8; MSVC `_JBLEN = 24` `u64`s), restore via `@longjmp(ptr, i32)`.
 /// - `XtensaEsp32S3`: the runtime's own pair ([[push_xtensa_setjmp]]), 1-arg like Unix (36 B, align 4).
-/// - `Riscv32Esp32C3` / `Riscv32Esp32P4`: newlib `setjmp` / `longjmp` (304 B, align 16).
+/// - `Riscv32Esp32C3` / `Riscv32Esp32P4`: the runtime's own compact pair ([[push_rv32_setjmp]]),
+///   56 B on `esp32c3` (`ilp32`) and 104 B on `esp32p4` (`ilp32f`), align 4.
 /// - `Aarch64Linux`: 1-arg `i32 @_setjmp(ptr) returns_twice` (320 B, align 16; covers glibc/musl
 ///   312 B `sizeof(jmp_buf)`), restore via `@_longjmp(ptr, i32)`.
 /// - Other Unix / Wasm: 1-arg `i32 @_setjmp(ptr) returns_twice` (256 B, align 16; covers Bionic
@@ -654,17 +655,17 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
             jmp_buf_bytes: 36,
             jmp_buf_align: 4,
         }
-        // newlib spells the pair without the BSD underscore; its RISC-V `jmp_buf` is 304 bytes.
+        // Compact RV32 callee-saved `jmp_buf`: 14 GPRs (56 B) on `esp32c3`, plus 12 FPRs (104 B) on `esp32p4`.
         LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 => TargetSetjmpAbi {
-            setjmp_sym: "setjmp",
-            longjmp_sym: "longjmp",
-            setjmp_decl: "declare i32 @setjmp(ptr) returns_twice nounwind",
-            longjmp_decl: "declare void @longjmp(ptr, i32) noreturn nounwind",
+            setjmp_sym: "__blood_setjmp",
+            longjmp_sym: "__blood_longjmp",
+            setjmp_decl: "declare i32 @__blood_setjmp(ptr) returns_twice nounwind",
+            longjmp_decl: "declare void @__blood_longjmp(ptr, i32) noreturn nounwind",
             frame_intrinsic_sym: .None,
             frame_intrinsic_decl: .None,
             frame_call_ir: .None,
-            jmp_buf_bytes: 304,
-            jmp_buf_align: 16,
+            jmp_buf_bytes: if t is LlvmTarget.Riscv32Esp32P4 { 104 } else { 56 },
+            jmp_buf_align: 4,
         }
         // Exhaustive over `LlvmTarget` so a new target cannot silently inherit 256 B.
         LlvmTarget.Aarch64Linux

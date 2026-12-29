@@ -493,7 +493,11 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
             push_freestanding_multi3(mut out, link)
             push_esp_alloc_wrappers(mut out, link)
             push_esp_task_locals(mut out, link, target)
-            if target_profile(target).arch is TargetArch.Xtensa { push_xtensa_setjmp(mut out) }
+            match target_profile(target).arch {
+                TargetArch.Xtensa => push_xtensa_setjmp(mut out)
+                TargetArch.Riscv32 => push_rv32_setjmp(mut out, target)
+                _ => ()
+            }
             push_esp_host_runtime(mut out, link, target)
         }
         if mode is .HostExport && target_is_darwin(target) {
